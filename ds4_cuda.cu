@@ -201,6 +201,7 @@ static uint32_t g_stream_expert_budget_override;
 static uint32_t g_stream_expert_auto_budget;
 static uint64_t g_stream_expert_auto_budget_bytes;
 static int g_stream_expert_auto_budget_notice;
+static int g_stream_prefill_global_cache_notice;
 static uint32_t g_stream_expert_runtime_cap;
 static uint32_t g_stream_expert_memory_cap_notice;
 static uint64_t g_stream_expert_runtime_gate_bytes;
@@ -1824,6 +1825,11 @@ static uint32_t cuda_stream_expert_cache_auto_budget_for_expert_bytes(
     return experts;
 }
 
+static int cuda_stream_prefill_global_cache_enabled(void) {
+    const char *env = getenv("DS4_CUDA_STREAMING_PREFILL_GLOBAL_CACHE");
+    return env && env[0] && strcmp(env, "0") != 0;
+}
+
 static void cuda_stream_expert_cache_note_size(
         uint64_t gate_expert_bytes,
         uint64_t down_expert_bytes) {
@@ -3027,6 +3033,7 @@ extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {
     g_stream_expert_auto_budget = 0;
     g_stream_expert_auto_budget_bytes = 0;
     g_stream_expert_auto_budget_notice = 0;
+    g_stream_prefill_global_cache_notice = 0;
     g_stream_expert_runtime_cap = 0;
     g_stream_expert_runtime_gate_bytes = 0;
     g_stream_expert_runtime_down_bytes = 0;
@@ -3042,6 +3049,7 @@ extern "C" void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
     g_stream_expert_auto_budget = 0;
     g_stream_expert_auto_budget_bytes = 0;
     g_stream_expert_auto_budget_notice = 0;
+    g_stream_prefill_global_cache_notice = 0;
     g_stream_expert_runtime_cap = 0;
     g_stream_expert_runtime_gate_bytes = 0;
     g_stream_expert_runtime_down_bytes = 0;
@@ -3534,6 +3542,13 @@ extern "C" int ds4_gpu_stream_expert_cache_prepare_selected_batch(
     }
 
     if (compact_ids.empty() || compact_ids.size() > UINT32_MAX) return 0;
+    const int allow_global_cache = cuda_stream_prefill_global_cache_enabled();
+    if (allow_global_cache && !g_stream_prefill_global_cache_notice) {
+        cuda_model_load_progress_finish();
+        fprintf(stderr,
+                "ds4: CUDA SSD streaming prefill global expert cache enabled\n");
+        g_stream_prefill_global_cache_notice = 1;
+    }
     return cuda_stream_selected_cache_begin_compact_load(
             model_map,
             model_size,
@@ -3549,7 +3564,7 @@ extern "C" int ds4_gpu_stream_expert_cache_prepare_selected_batch(
             gate_expert_bytes,
             down_expert_bytes,
             1,
-            0);
+            allow_global_cache);
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_seed_experts(
