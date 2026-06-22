@@ -159,6 +159,7 @@ struct cuda_stream_selected_cache {
 
 struct cuda_stream_expert_cache_slot {
     int valid;
+    uint8_t origin;
     const void *model_map;
     uint64_t model_size;
     uint32_t layer;
@@ -245,6 +246,15 @@ struct cuda_stream_timing_state {
     std::atomic<uint64_t> stream_sync_nsec;
 };
 
+struct cuda_stream_hit_origin_timing {
+    std::atomic<uint64_t> preload_hits;
+    std::atomic<uint64_t> prefill_hits;
+    std::atomic<uint64_t> decode_hits;
+    std::atomic<uint64_t> unknown_hits;
+    std::atomic<uint64_t> prefill_evictions;
+    std::atomic<uint64_t> decode_evictions;
+};
+
 enum {
     CUDA_STREAM_TIMING_PHASE_OTHER = 0,
     CUDA_STREAM_TIMING_PHASE_PREFILL = 1,
@@ -252,8 +262,16 @@ enum {
     CUDA_STREAM_TIMING_PHASE_COUNT = 3
 };
 
+enum {
+    CUDA_STREAM_EXPERT_ORIGIN_UNKNOWN = 0,
+    CUDA_STREAM_EXPERT_ORIGIN_PRELOAD = 1,
+    CUDA_STREAM_EXPERT_ORIGIN_PREFILL = 2,
+    CUDA_STREAM_EXPERT_ORIGIN_DECODE = 3
+};
+
 static cuda_stream_timing_state g_stream_timing;
 static cuda_stream_timing_state g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_COUNT];
+static cuda_stream_hit_origin_timing g_stream_hit_origin_timing;
 static std::atomic<int> g_stream_timing_enabled{-1};
 static __thread int g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
 
@@ -887,6 +905,41 @@ static void cuda_stream_timing_add(std::atomic<uint64_t> cuda_stream_timing_stat
     (g_stream_timing_phase[phase].*field).fetch_add(value, std::memory_order_relaxed);
 }
 
+static void cuda_stream_timing_note_decode_hit_origin(uint8_t origin) {
+    if (g_stream_timing_current_phase != CUDA_STREAM_TIMING_PHASE_DECODE ||
+        !cuda_stream_timing_enabled()) {
+        return;
+    }
+    switch (origin) {
+    case CUDA_STREAM_EXPERT_ORIGIN_PRELOAD:
+        g_stream_hit_origin_timing.preload_hits.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case CUDA_STREAM_EXPERT_ORIGIN_PREFILL:
+        g_stream_hit_origin_timing.prefill_hits.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case CUDA_STREAM_EXPERT_ORIGIN_DECODE:
+        g_stream_hit_origin_timing.decode_hits.fetch_add(1, std::memory_order_relaxed);
+        break;
+    default:
+        g_stream_hit_origin_timing.unknown_hits.fetch_add(1, std::memory_order_relaxed);
+        break;
+    }
+}
+
+static void cuda_stream_timing_note_evicted_origin(uint8_t origin) {
+    if (!cuda_stream_timing_enabled()) return;
+    switch (origin) {
+    case CUDA_STREAM_EXPERT_ORIGIN_PREFILL:
+        g_stream_hit_origin_timing.prefill_evictions.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case CUDA_STREAM_EXPERT_ORIGIN_DECODE:
+        g_stream_hit_origin_timing.decode_evictions.fetch_add(1, std::memory_order_relaxed);
+        break;
+    default:
+        break;
+    }
+}
+
 static double cuda_stream_timing_sec(uint64_t nsec) {
     return (double)nsec / 1.0e9;
 }
@@ -937,6 +990,25 @@ static void cuda_stream_timing_print(void) {
                                    &g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_PREFILL]);
     cuda_stream_timing_print_phase("decode",
                                    &g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_DECODE]);
+    fprintf(stderr, "  decode cache hit origins:\n");
+    fprintf(stderr,
+            "    preload/hotlist: %llu\n",
+            (unsigned long long)g_stream_hit_origin_timing.preload_hits.load(std::memory_order_relaxed));
+    fprintf(stderr,
+            "    prefill-loaded: %llu\n",
+            (unsigned long long)g_stream_hit_origin_timing.prefill_hits.load(std::memory_order_relaxed));
+    fprintf(stderr,
+            "    decode-loaded: %llu\n",
+            (unsigned long long)g_stream_hit_origin_timing.decode_hits.load(std::memory_order_relaxed));
+    fprintf(stderr,
+            "    unknown: %llu\n",
+            (unsigned long long)g_stream_hit_origin_timing.unknown_hits.load(std::memory_order_relaxed));
+    fprintf(stderr,
+            "    evicted prefill-loaded experts: %llu\n",
+            (unsigned long long)g_stream_hit_origin_timing.prefill_evictions.load(std::memory_order_relaxed));
+    fprintf(stderr,
+            "    evicted decode-loaded experts: %llu\n",
+            (unsigned long long)g_stream_hit_origin_timing.decode_evictions.load(std::memory_order_relaxed));
     if (cuda_stream_timing_state_sum(&g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_OTHER]) != 0) {
         cuda_stream_timing_print_phase("other",
                                        &g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_OTHER]);
@@ -960,6 +1032,15 @@ static void cuda_stream_timing_reset_state(cuda_stream_timing_state *s) {
     s->stream_sync_nsec.store(0, std::memory_order_relaxed);
 }
 
+static void cuda_stream_hit_origin_timing_reset(void) {
+    g_stream_hit_origin_timing.preload_hits.store(0, std::memory_order_relaxed);
+    g_stream_hit_origin_timing.prefill_hits.store(0, std::memory_order_relaxed);
+    g_stream_hit_origin_timing.decode_hits.store(0, std::memory_order_relaxed);
+    g_stream_hit_origin_timing.unknown_hits.store(0, std::memory_order_relaxed);
+    g_stream_hit_origin_timing.prefill_evictions.store(0, std::memory_order_relaxed);
+    g_stream_hit_origin_timing.decode_evictions.store(0, std::memory_order_relaxed);
+}
+
 static void cuda_stream_timing_reset(void) {
     g_stream_timing_enabled.store(-1, std::memory_order_relaxed);
     g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
@@ -967,6 +1048,7 @@ static void cuda_stream_timing_reset(void) {
     for (int i = 0; i < CUDA_STREAM_TIMING_PHASE_COUNT; i++) {
         cuda_stream_timing_reset_state(&g_stream_timing_phase[i]);
     }
+    cuda_stream_hit_origin_timing_reset();
 }
 
 static int cuda_model_load_progress_enabled(void) {
@@ -1628,6 +1710,7 @@ static void cuda_stream_expert_cache_release_all(void) {
 static void cuda_stream_expert_cache_invalidate(void) {
     for (cuda_stream_expert_cache_slot &slot : g_stream_expert_cache.slots) {
         slot.valid = 0;
+        slot.origin = CUDA_STREAM_EXPERT_ORIGIN_UNKNOWN;
     }
     g_stream_expert_cache.valid = 0;
     g_stream_expert_cache.count = 0;
@@ -2261,7 +2344,8 @@ static int cuda_stream_expert_cache_load_slot(
         uint64_t up_offset,
         uint64_t down_offset,
         uint64_t gate_expert_bytes,
-        uint64_t down_expert_bytes) {
+        uint64_t down_expert_bytes,
+        uint8_t origin) {
     const uint64_t gate_src =
         gate_offset + (uint64_t)expert * gate_expert_bytes;
     const uint64_t up_src =
@@ -2270,6 +2354,9 @@ static int cuda_stream_expert_cache_load_slot(
         down_offset + (uint64_t)expert * down_expert_bytes;
     const uint64_t gate_dst = (uint64_t)slot * gate_expert_bytes;
     const uint64_t down_dst = (uint64_t)slot * down_expert_bytes;
+    const uint8_t evicted_origin =
+        cache->slots[slot].valid ? cache->slots[slot].origin :
+                                   CUDA_STREAM_EXPERT_ORIGIN_UNKNOWN;
     if (!cuda_model_copy_to_device_streamed(cache->gate_ptr + gate_dst,
                                             model_map,
                                             model_size,
@@ -2290,8 +2377,10 @@ static int cuda_stream_expert_cache_load_slot(
                                             "cached moe_down")) {
         return 0;
     }
+    cuda_stream_timing_note_evicted_origin(evicted_origin);
     cuda_stream_expert_cache_slot &entry = cache->slots[slot];
     entry.valid = 1;
+    entry.origin = origin;
     entry.model_map = model_map;
     entry.model_size = model_size;
     entry.layer = layer;
@@ -2317,7 +2406,8 @@ static int cuda_stream_expert_cache_seed_one(
         uint64_t up_offset,
         uint64_t down_offset,
         uint64_t gate_expert_bytes,
-        uint64_t down_expert_bytes) {
+        uint64_t down_expert_bytes,
+        uint8_t origin) {
     int cache_slot = cuda_stream_expert_cache_find(cache,
                                                    model_map,
                                                    model_size,
@@ -2347,7 +2437,8 @@ static int cuda_stream_expert_cache_seed_one(
                                             up_offset,
                                             down_offset,
                                             gate_expert_bytes,
-                                            down_expert_bytes)) {
+                                            down_expert_bytes,
+                                            origin)) {
         return 0;
     }
     if (append && cache->count < cache->capacity) cache->count++;
@@ -3171,7 +3262,8 @@ extern "C" int ds4_gpu_stream_expert_cache_seed_selected(
                                                up_offset,
                                                down_offset,
                                                gate_expert_bytes,
-                                               down_expert_bytes)) {
+                                               down_expert_bytes,
+                                               CUDA_STREAM_EXPERT_ORIGIN_PREFILL)) {
             cuda_stream_expert_cache_invalidate();
             return 1;
         }
@@ -3300,6 +3392,8 @@ static int cuda_stream_selected_cache_begin_compact_load(
                                               down_expert_bytes);
             if (cache_slot >= 0) {
                 cache_hits++;
+                cuda_stream_timing_note_decode_hit_origin(
+                    expert_cache->slots[(uint32_t)cache_slot].origin);
                 expert_cache->slots[(uint32_t)cache_slot].age =
                     ++expert_cache->tick;
             } else {
@@ -3307,6 +3401,12 @@ static int cuda_stream_selected_cache_begin_compact_load(
                 const uint32_t load_slot =
                     cuda_stream_expert_cache_lru_slot(expert_cache);
                 const int append = !expert_cache->slots[load_slot].valid;
+                const uint8_t load_origin =
+                    g_stream_timing_current_phase == CUDA_STREAM_TIMING_PHASE_DECODE ?
+                        CUDA_STREAM_EXPERT_ORIGIN_DECODE :
+                    g_stream_timing_current_phase == CUDA_STREAM_TIMING_PHASE_PREFILL ?
+                        CUDA_STREAM_EXPERT_ORIGIN_PREFILL :
+                        CUDA_STREAM_EXPERT_ORIGIN_UNKNOWN;
                 if (cuda_stream_expert_cache_load_slot(expert_cache,
                                                        model_map,
                                                        model_size,
@@ -3318,7 +3418,8 @@ static int cuda_stream_selected_cache_begin_compact_load(
                                                        up_offset,
                                                        down_offset,
                                                        gate_expert_bytes,
-                                                       down_expert_bytes)) {
+                                                       down_expert_bytes,
+                                                       load_origin)) {
                     if (append && expert_cache->count < expert_cache->capacity) {
                         expert_cache->count++;
                     }
@@ -3653,7 +3754,8 @@ extern "C" int ds4_gpu_stream_expert_cache_seed_experts(
                                                up_offset,
                                                down_offset,
                                                gate_expert_bytes,
-                                               down_expert_bytes)) {
+                                               down_expert_bytes,
+                                               CUDA_STREAM_EXPERT_ORIGIN_PRELOAD)) {
             cuda_stream_expert_cache_invalidate();
             return 1;
         }
