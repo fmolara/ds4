@@ -257,6 +257,17 @@ struct cuda_stream_hit_origin_timing {
     std::atomic<uint64_t> decode_evictions;
 };
 
+struct cuda_stream_resident_cache_timing {
+    std::atomic<uint64_t> reallocate_nonempty;
+    std::atomic<uint64_t> keep_existing_nonempty;
+    std::atomic<uint64_t> last_phase;
+    std::atomic<uint64_t> last_requested_cap;
+    std::atomic<uint64_t> last_target_cap;
+    std::atomic<uint64_t> last_live_cap;
+    std::atomic<uint64_t> last_old_capacity;
+    std::atomic<uint64_t> last_old_count;
+};
+
 enum {
     CUDA_STREAM_TIMING_PHASE_OTHER = 0,
     CUDA_STREAM_TIMING_PHASE_PREFILL = 1,
@@ -276,6 +287,7 @@ static cuda_stream_timing_state g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_C
 static cuda_stream_timing_state g_stream_timing_decode_window[DS4_CUDA_STREAM_TIMING_MAX_WINDOWS];
 static std::atomic<uint64_t> g_stream_timing_decode_window_tokens[DS4_CUDA_STREAM_TIMING_MAX_WINDOWS];
 static cuda_stream_hit_origin_timing g_stream_hit_origin_timing;
+static cuda_stream_resident_cache_timing g_stream_resident_cache_timing;
 static std::atomic<int> g_stream_timing_enabled{-1};
 static std::atomic<uint64_t> g_stream_timing_decode_token_count{0};
 static std::atomic<uint32_t> g_stream_timing_decode_last_layer{UINT32_MAX};
@@ -317,6 +329,7 @@ struct cuda_stream_timing_decode_window_scope {
 };
 
 static int cuda_ok(cudaError_t err, const char *what);
+static void cuda_model_load_progress_finish(void);
 static const char *cuda_model_range_ptr_from_fd(
         const void *model_map,
         uint64_t offset,
@@ -998,6 +1011,56 @@ static void cuda_stream_timing_note_evicted_origin(uint8_t origin) {
     }
 }
 
+static void cuda_stream_timing_note_resident_realloc(uint32_t requested_cap,
+                                                     uint32_t target_cap,
+                                                     uint32_t live_cap,
+                                                     uint32_t old_capacity,
+                                                     uint32_t old_count) {
+    if (!cuda_stream_timing_enabled() || old_count == 0) return;
+    g_stream_resident_cache_timing.reallocate_nonempty.fetch_add(1,
+                                                                std::memory_order_relaxed);
+    g_stream_resident_cache_timing.last_phase.store((uint64_t)g_stream_timing_current_phase,
+                                                    std::memory_order_relaxed);
+    g_stream_resident_cache_timing.last_requested_cap.store(requested_cap,
+                                                           std::memory_order_relaxed);
+    g_stream_resident_cache_timing.last_target_cap.store(target_cap,
+                                                        std::memory_order_relaxed);
+    g_stream_resident_cache_timing.last_live_cap.store(live_cap,
+                                                      std::memory_order_relaxed);
+    g_stream_resident_cache_timing.last_old_capacity.store(old_capacity,
+                                                          std::memory_order_relaxed);
+    g_stream_resident_cache_timing.last_old_count.store(old_count,
+                                                       std::memory_order_relaxed);
+    cuda_model_load_progress_finish();
+    fprintf(stderr,
+            "ds4: CUDA stream timing: resident expert cache realloc phase=%d requested=%u target=%u live_cap=%u old_cap=%u old_count=%u\n",
+            g_stream_timing_current_phase,
+            requested_cap,
+            target_cap,
+            live_cap,
+            old_capacity,
+            old_count);
+}
+
+static void cuda_stream_timing_note_resident_keep_existing(uint32_t requested_cap,
+                                                           uint32_t live_cap,
+                                                           uint32_t old_capacity,
+                                                           uint32_t old_count) {
+    if (!cuda_stream_timing_enabled()) return;
+    const uint64_t prior =
+        g_stream_resident_cache_timing.keep_existing_nonempty.fetch_add(1,
+                                                                        std::memory_order_relaxed);
+    if (prior != 0) return;
+    cuda_model_load_progress_finish();
+    fprintf(stderr,
+            "ds4: CUDA resident expert cache keep existing non-empty cache phase=%d requested=%u live_cap=%u old_cap=%u old_count=%u\n",
+            g_stream_timing_current_phase,
+            requested_cap,
+            live_cap,
+            old_capacity,
+            old_count);
+}
+
 static double cuda_stream_timing_sec(uint64_t nsec) {
     return (double)nsec / 1.0e9;
 }
@@ -1115,6 +1178,22 @@ static void cuda_stream_timing_print(void) {
     fprintf(stderr,
             "    evicted decode-loaded experts: %llu\n",
             (unsigned long long)g_stream_hit_origin_timing.decode_evictions.load(std::memory_order_relaxed));
+    if (g_stream_resident_cache_timing.reallocate_nonempty.load(std::memory_order_relaxed) != 0) {
+        fprintf(stderr, "  resident expert cache events:\n");
+        fprintf(stderr,
+                "    non-empty reallocations: %llu last_phase=%llu requested=%llu target=%llu live_cap=%llu old_cap=%llu old_count=%llu\n",
+                (unsigned long long)g_stream_resident_cache_timing.reallocate_nonempty.load(std::memory_order_relaxed),
+                (unsigned long long)g_stream_resident_cache_timing.last_phase.load(std::memory_order_relaxed),
+                (unsigned long long)g_stream_resident_cache_timing.last_requested_cap.load(std::memory_order_relaxed),
+                (unsigned long long)g_stream_resident_cache_timing.last_target_cap.load(std::memory_order_relaxed),
+                (unsigned long long)g_stream_resident_cache_timing.last_live_cap.load(std::memory_order_relaxed),
+                (unsigned long long)g_stream_resident_cache_timing.last_old_capacity.load(std::memory_order_relaxed),
+                (unsigned long long)g_stream_resident_cache_timing.last_old_count.load(std::memory_order_relaxed));
+    }
+    if (g_stream_resident_cache_timing.keep_existing_nonempty.load(std::memory_order_relaxed) != 0) {
+        fprintf(stderr, "  resident expert cache growth skips: %llu\n",
+                (unsigned long long)g_stream_resident_cache_timing.keep_existing_nonempty.load(std::memory_order_relaxed));
+    }
     if (cuda_stream_timing_state_sum(&g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_OTHER]) != 0) {
         cuda_stream_timing_print_phase("other",
                                        &g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_OTHER]);
@@ -1147,6 +1226,17 @@ static void cuda_stream_hit_origin_timing_reset(void) {
     g_stream_hit_origin_timing.decode_evictions.store(0, std::memory_order_relaxed);
 }
 
+static void cuda_stream_resident_cache_timing_reset(void) {
+    g_stream_resident_cache_timing.reallocate_nonempty.store(0, std::memory_order_relaxed);
+    g_stream_resident_cache_timing.keep_existing_nonempty.store(0, std::memory_order_relaxed);
+    g_stream_resident_cache_timing.last_phase.store(0, std::memory_order_relaxed);
+    g_stream_resident_cache_timing.last_requested_cap.store(0, std::memory_order_relaxed);
+    g_stream_resident_cache_timing.last_target_cap.store(0, std::memory_order_relaxed);
+    g_stream_resident_cache_timing.last_live_cap.store(0, std::memory_order_relaxed);
+    g_stream_resident_cache_timing.last_old_capacity.store(0, std::memory_order_relaxed);
+    g_stream_resident_cache_timing.last_old_count.store(0, std::memory_order_relaxed);
+}
+
 static void cuda_stream_timing_reset(void) {
     g_stream_timing_enabled.store(-1, std::memory_order_relaxed);
     g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
@@ -1162,6 +1252,7 @@ static void cuda_stream_timing_reset(void) {
         g_stream_timing_decode_window_tokens[i].store(0, std::memory_order_relaxed);
     }
     cuda_stream_hit_origin_timing_reset();
+    cuda_stream_resident_cache_timing_reset();
 }
 
 static int cuda_model_load_progress_enabled(void) {
@@ -2301,6 +2392,24 @@ static cuda_stream_expert_cache *cuda_stream_expert_cache_prepare(
         g_stream_expert_cache.slots.size() == g_stream_expert_cache.capacity) {
         return &g_stream_expert_cache;
     }
+    if (same_dims &&
+        g_stream_expert_cache.valid &&
+        g_stream_expert_cache.capacity != 0 &&
+        g_stream_expert_cache.count != 0 &&
+        g_stream_expert_cache.slots.size() == g_stream_expert_cache.capacity &&
+        cap > g_stream_expert_cache.capacity) {
+        cuda_stream_timing_note_resident_keep_existing(requested_cap,
+                                                       cap,
+                                                       g_stream_expert_cache.capacity,
+                                                       g_stream_expert_cache.count);
+        return &g_stream_expert_cache;
+    }
+
+    cuda_stream_timing_note_resident_realloc(requested_cap,
+                                             target_cap,
+                                             cap,
+                                             g_stream_expert_cache.capacity,
+                                             g_stream_expert_cache.count);
     cuda_stream_expert_cache_release_all();
     while (cap != 0) {
         if ((uint64_t)cap > UINT64_MAX / gate_expert_bytes ||
