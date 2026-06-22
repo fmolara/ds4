@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 
@@ -220,6 +221,50 @@ static void *g_stream_selected_stage[4];
 static cudaEvent_t g_stream_selected_stage_event[4];
 static uint64_t g_stream_selected_stage_bytes;
 static cudaStream_t g_stream_selected_upload_stream;
+
+struct cuda_stream_timing_state {
+    std::atomic<uint64_t> selected_cache_load_calls;
+    std::atomic<uint64_t> selected_expert_slots;
+    std::atomic<uint64_t> cache_hits;
+    std::atomic<uint64_t> cache_misses;
+    std::atomic<uint64_t> direct_loads;
+    std::atomic<uint64_t> streamed_copy_calls;
+    std::atomic<uint64_t> streamed_copy_bytes;
+    std::atomic<uint64_t> staged_read_calls;
+    std::atomic<uint64_t> staged_read_bytes;
+    std::atomic<uint64_t> staged_read_nsec;
+    std::atomic<uint64_t> h2d_upload_bytes;
+    std::atomic<uint64_t> h2d_upload_enqueue_nsec;
+    std::atomic<uint64_t> stream_sync_nsec;
+};
+
+enum {
+    CUDA_STREAM_TIMING_PHASE_OTHER = 0,
+    CUDA_STREAM_TIMING_PHASE_PREFILL = 1,
+    CUDA_STREAM_TIMING_PHASE_DECODE = 2,
+    CUDA_STREAM_TIMING_PHASE_COUNT = 3
+};
+
+static cuda_stream_timing_state g_stream_timing;
+static cuda_stream_timing_state g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_COUNT];
+static std::atomic<int> g_stream_timing_enabled{-1};
+static __thread int g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
+
+static int cuda_stream_timing_enabled(void);
+
+struct cuda_stream_timing_phase_scope {
+    int previous;
+    int active;
+    explicit cuda_stream_timing_phase_scope(int phase) : previous(g_stream_timing_current_phase), active(0) {
+        if (cuda_stream_timing_enabled()) {
+            g_stream_timing_current_phase = phase;
+            active = 1;
+        }
+    }
+    ~cuda_stream_timing_phase_scope() {
+        if (active) g_stream_timing_current_phase = previous;
+    }
+};
 
 static int cuda_ok(cudaError_t err, const char *what);
 static const char *cuda_model_range_ptr_from_fd(
@@ -801,6 +846,122 @@ static double cuda_wall_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1.0e-9;
 }
 
+static int cuda_stream_timing_enabled(void) {
+    int cached = g_stream_timing_enabled.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached;
+    const char *env = getenv("DS4_CUDA_STREAM_TIMING");
+    const int enabled = (env && strcmp(env, "1") == 0) ? 1 : 0;
+    int expected = -1;
+    if (!g_stream_timing_enabled.compare_exchange_strong(expected,
+                                                         enabled,
+                                                         std::memory_order_relaxed,
+                                                         std::memory_order_relaxed)) {
+        cached = g_stream_timing_enabled.load(std::memory_order_relaxed);
+        return cached > 0;
+    }
+    return enabled;
+}
+
+static uint64_t cuda_stream_timing_nsec_since(double t0) {
+    const double elapsed = cuda_wall_sec() - t0;
+    if (elapsed <= 0.0) return 0;
+    if (elapsed >= (double)UINT64_MAX / 1.0e9) return UINT64_MAX;
+    return (uint64_t)(elapsed * 1.0e9 + 0.5);
+}
+
+static void cuda_stream_timing_add(std::atomic<uint64_t> cuda_stream_timing_state::*field,
+                                   uint64_t value) {
+    if (value == 0) return;
+    (g_stream_timing.*field).fetch_add(value, std::memory_order_relaxed);
+    int phase = g_stream_timing_current_phase;
+    if (phase < 0 || phase >= CUDA_STREAM_TIMING_PHASE_COUNT) {
+        phase = CUDA_STREAM_TIMING_PHASE_OTHER;
+    }
+    (g_stream_timing_phase[phase].*field).fetch_add(value, std::memory_order_relaxed);
+}
+
+static double cuda_stream_timing_sec(uint64_t nsec) {
+    return (double)nsec / 1.0e9;
+}
+
+static uint64_t cuda_stream_timing_state_sum(const cuda_stream_timing_state *s) {
+    return s->selected_cache_load_calls.load(std::memory_order_relaxed) +
+           s->selected_expert_slots.load(std::memory_order_relaxed) +
+           s->cache_hits.load(std::memory_order_relaxed) +
+           s->cache_misses.load(std::memory_order_relaxed) +
+           s->direct_loads.load(std::memory_order_relaxed) +
+           s->streamed_copy_calls.load(std::memory_order_relaxed) +
+           s->streamed_copy_bytes.load(std::memory_order_relaxed) +
+           s->staged_read_calls.load(std::memory_order_relaxed) +
+           s->staged_read_bytes.load(std::memory_order_relaxed) +
+           s->staged_read_nsec.load(std::memory_order_relaxed) +
+           s->h2d_upload_bytes.load(std::memory_order_relaxed) +
+           s->h2d_upload_enqueue_nsec.load(std::memory_order_relaxed) +
+           s->stream_sync_nsec.load(std::memory_order_relaxed);
+}
+
+static void cuda_stream_timing_print_phase(const char *name,
+                                           const cuda_stream_timing_state *s) {
+    fprintf(stderr, "  %s:\n", name);
+    fprintf(stderr,
+            "    selected cache loads: calls=%llu slots=%llu hits=%llu misses=%llu direct=%llu\n",
+            (unsigned long long)s->selected_cache_load_calls.load(std::memory_order_relaxed),
+            (unsigned long long)s->selected_expert_slots.load(std::memory_order_relaxed),
+            (unsigned long long)s->cache_hits.load(std::memory_order_relaxed),
+            (unsigned long long)s->cache_misses.load(std::memory_order_relaxed),
+            (unsigned long long)s->direct_loads.load(std::memory_order_relaxed));
+    fprintf(stderr,
+            "    staged reads: calls=%llu bytes=%.2f GiB time=%.3f s\n",
+            (unsigned long long)s->staged_read_calls.load(std::memory_order_relaxed),
+            (double)s->staged_read_bytes.load(std::memory_order_relaxed) / 1073741824.0,
+            cuda_stream_timing_sec(s->staged_read_nsec.load(std::memory_order_relaxed)));
+    fprintf(stderr,
+            "    H2D uploads: calls=%llu bytes=%.2f GiB enqueue=%.3f s sync/wait=%.3f s\n",
+            (unsigned long long)s->streamed_copy_calls.load(std::memory_order_relaxed),
+            (double)s->h2d_upload_bytes.load(std::memory_order_relaxed) / 1073741824.0,
+            cuda_stream_timing_sec(s->h2d_upload_enqueue_nsec.load(std::memory_order_relaxed)),
+            cuda_stream_timing_sec(s->stream_sync_nsec.load(std::memory_order_relaxed)));
+}
+
+static void cuda_stream_timing_print(void) {
+    if (!cuda_stream_timing_enabled()) return;
+    fprintf(stderr, "ds4: CUDA stream timing:\n");
+    cuda_stream_timing_print_phase("prefill",
+                                   &g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_PREFILL]);
+    cuda_stream_timing_print_phase("decode",
+                                   &g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_DECODE]);
+    if (cuda_stream_timing_state_sum(&g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_OTHER]) != 0) {
+        cuda_stream_timing_print_phase("other",
+                                       &g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_OTHER]);
+    }
+    cuda_stream_timing_print_phase("total", &g_stream_timing);
+}
+
+static void cuda_stream_timing_reset_state(cuda_stream_timing_state *s) {
+    s->selected_cache_load_calls.store(0, std::memory_order_relaxed);
+    s->selected_expert_slots.store(0, std::memory_order_relaxed);
+    s->cache_hits.store(0, std::memory_order_relaxed);
+    s->cache_misses.store(0, std::memory_order_relaxed);
+    s->direct_loads.store(0, std::memory_order_relaxed);
+    s->streamed_copy_calls.store(0, std::memory_order_relaxed);
+    s->streamed_copy_bytes.store(0, std::memory_order_relaxed);
+    s->staged_read_calls.store(0, std::memory_order_relaxed);
+    s->staged_read_bytes.store(0, std::memory_order_relaxed);
+    s->staged_read_nsec.store(0, std::memory_order_relaxed);
+    s->h2d_upload_bytes.store(0, std::memory_order_relaxed);
+    s->h2d_upload_enqueue_nsec.store(0, std::memory_order_relaxed);
+    s->stream_sync_nsec.store(0, std::memory_order_relaxed);
+}
+
+static void cuda_stream_timing_reset(void) {
+    g_stream_timing_enabled.store(-1, std::memory_order_relaxed);
+    g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
+    cuda_stream_timing_reset_state(&g_stream_timing);
+    for (int i = 0; i < CUDA_STREAM_TIMING_PHASE_COUNT; i++) {
+        cuda_stream_timing_reset_state(&g_stream_timing_phase[i]);
+    }
+}
+
 static int cuda_model_load_progress_enabled(void) {
     if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE") != NULL) return 0;
     return 1;
@@ -1070,6 +1231,8 @@ static int cuda_pread_full(int fd, void *buf, uint64_t bytes, uint64_t offset) {
 static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
                                  uint64_t offset, uint64_t bytes,
                                  const char **payload) {
+    const int timing = cuda_stream_timing_enabled();
+    const double t0 = timing ? cuda_wall_sec() : 0.0;
     *payload = (const char *)stage;
 #if defined(__linux__) && defined(O_DIRECT)
     if (g_model_direct_fd >= 0 && g_model_direct_align > 1 && g_model_file_size != 0) {
@@ -1084,6 +1247,12 @@ static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
             if (cuda_pread_full(g_model_direct_fd, stage, read_size, aligned_off)) {
                 *payload = (const char *)stage + delta;
                 errno = saved_errno;
+                if (timing) {
+                    cuda_stream_timing_add(&cuda_stream_timing_state::staged_read_calls, 1);
+                    cuda_stream_timing_add(&cuda_stream_timing_state::staged_read_bytes, read_size);
+                    cuda_stream_timing_add(&cuda_stream_timing_state::staged_read_nsec,
+                                           cuda_stream_timing_nsec_since(t0));
+                }
                 return 1;
             }
             const int direct_errno = errno;
@@ -1101,7 +1270,14 @@ static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
 #else
     (void)stage_bytes;
 #endif
-    return cuda_pread_full(g_model_fd, stage, bytes, offset);
+    const int ok = cuda_pread_full(g_model_fd, stage, bytes, offset);
+    if (ok && timing) {
+        cuda_stream_timing_add(&cuda_stream_timing_state::staged_read_calls, 1);
+        cuda_stream_timing_add(&cuda_stream_timing_state::staged_read_bytes, bytes);
+        cuda_stream_timing_add(&cuda_stream_timing_state::staged_read_nsec,
+                               cuda_stream_timing_nsec_since(t0));
+    }
+    return ok;
 }
 
 static uint64_t cuda_model_cache_limit_bytes(void) {
@@ -2160,13 +2336,26 @@ static int cuda_model_copy_to_device_streamed(
         return 0;
     }
     if (bytes == 0) return 1;
+    const int timing = cuda_stream_timing_enabled();
+    if (timing) {
+        cuda_stream_timing_add(&cuda_stream_timing_state::streamed_copy_calls, 1);
+        cuda_stream_timing_add(&cuda_stream_timing_state::streamed_copy_bytes, bytes);
+    }
     if (g_model_fd < 0 ||
         (g_model_fd_host_base != NULL && model_map != g_model_fd_host_base)) {
-        return cuda_ok(cudaMemcpy(dst,
-                                  (const char *)model_map + offset,
-                                  (size_t)bytes,
-                                  cudaMemcpyHostToDevice),
-                       what ? what : "stream selected expert copy");
+        const double t_copy = timing ? cuda_wall_sec() : 0.0;
+        cudaError_t err = cudaMemcpy(dst,
+                                     (const char *)model_map + offset,
+                                     (size_t)bytes,
+                                     cudaMemcpyHostToDevice);
+        if (timing) {
+            cuda_stream_timing_add(&cuda_stream_timing_state::h2d_upload_enqueue_nsec,
+                                   cuda_stream_timing_nsec_since(t_copy));
+            if (err == cudaSuccess) {
+                cuda_stream_timing_add(&cuda_stream_timing_state::h2d_upload_bytes, bytes);
+            }
+        }
+        return cuda_ok(err, what ? what : "stream selected expert copy");
     }
 
     const uint64_t chunk = cuda_model_copy_chunk_bytes();
@@ -2180,7 +2369,12 @@ static int cuda_model_copy_to_device_streamed(
         const uint64_t n = (bytes - copied < chunk) ? (bytes - copied) : chunk;
         const uint64_t bi = chunk_idx % 4u;
         if (chunk_idx >= 4u) {
+            const double t_sync = timing ? cuda_wall_sec() : 0.0;
             err = cudaEventSynchronize(g_stream_selected_stage_event[bi]);
+            if (timing) {
+                cuda_stream_timing_add(&cuda_stream_timing_state::stream_sync_nsec,
+                                       cuda_stream_timing_nsec_since(t_sync));
+            }
             if (err != cudaSuccess) {
                 fprintf(stderr,
                         "ds4: CUDA streaming selected staging wait failed for %s: %s\n",
@@ -2204,11 +2398,19 @@ static int cuda_model_copy_to_device_streamed(
                     strerror(errno));
             return 0;
         }
+        const double t_copy = timing ? cuda_wall_sec() : 0.0;
         err = cudaMemcpyAsync(dst + copied,
                               payload,
                               (size_t)n,
                               cudaMemcpyHostToDevice,
                               g_stream_selected_upload_stream);
+        if (timing) {
+            cuda_stream_timing_add(&cuda_stream_timing_state::h2d_upload_enqueue_nsec,
+                                   cuda_stream_timing_nsec_since(t_copy));
+            if (err == cudaSuccess) {
+                cuda_stream_timing_add(&cuda_stream_timing_state::h2d_upload_bytes, n);
+            }
+        }
         if (err != cudaSuccess) {
             fprintf(stderr,
                     "ds4: CUDA streaming selected copy failed for %s at %.2f MiB: %s\n",
@@ -2234,7 +2436,12 @@ static int cuda_model_copy_to_device_streamed(
         chunk_idx++;
     }
 
+    const double t_sync = timing ? cuda_wall_sec() : 0.0;
     err = cudaStreamSynchronize(g_stream_selected_upload_stream);
+    if (timing) {
+        cuda_stream_timing_add(&cuda_stream_timing_state::stream_sync_nsec,
+                               cuda_stream_timing_nsec_since(t_sync));
+    }
     if (err != cudaSuccess) {
         fprintf(stderr,
                 "ds4: CUDA streaming selected upload sync failed for %s: %s\n",
@@ -2274,6 +2481,7 @@ extern "C" int ds4_gpu_init(void) {
 
 extern "C" void ds4_gpu_cleanup(void) {
     (void)cudaDeviceSynchronize();
+    cuda_stream_timing_print();
     if (g_cublas_ready) {
         (void)cublasDestroy(g_cublas);
         g_cublas_ready = 0;
@@ -2341,6 +2549,7 @@ extern "C" void ds4_gpu_cleanup(void) {
         (void)cudaStreamDestroy(g_model_prefetch_stream);
         g_model_prefetch_stream = NULL;
     }
+    cuda_stream_timing_reset();
 }
 
 __global__ static void fill_f32_kernel(float *x, uint64_t n, float v);
@@ -2840,6 +3049,7 @@ extern "C" int ds4_gpu_stream_expert_cache_seed_selected(
         return 0;
     }
 
+    cuda_stream_timing_phase_scope timing_phase(CUDA_STREAM_TIMING_PHASE_PREFILL);
     cuda_stream_expert_cache *cache =
         cuda_stream_expert_cache_prepare(gate_expert_bytes,
                                          down_expert_bytes,
@@ -3095,6 +3305,14 @@ static int cuda_stream_selected_cache_begin_compact_load(
     g_stream_selected_cache.slot_selected_tensor.owner = 0;
     g_stream_selected_cache.valid = 1;
 
+    if (cuda_stream_timing_enabled()) {
+        cuda_stream_timing_add(&cuda_stream_timing_state::selected_cache_load_calls, 1);
+        cuda_stream_timing_add(&cuda_stream_timing_state::selected_expert_slots, slot_count);
+        cuda_stream_timing_add(&cuda_stream_timing_state::cache_hits, cache_hits);
+        cuda_stream_timing_add(&cuda_stream_timing_state::cache_misses, cache_misses);
+        cuda_stream_timing_add(&cuda_stream_timing_state::direct_loads, direct_loads);
+    }
+
     if (getenv("DS4_CUDA_STREAMING_EXPERT_CACHE_VERBOSE")) {
         cuda_model_load_progress_finish();
         fprintf(stderr,
@@ -3129,6 +3347,7 @@ extern "C" int ds4_gpu_stream_expert_cache_begin_selected_load(
     const uint64_t down_offset = table->down_offset;
     const uint64_t gate_expert_bytes = table->gate_expert_bytes;
     const uint64_t down_expert_bytes = table->down_expert_bytes;
+    cuda_stream_timing_phase_scope timing_phase(CUDA_STREAM_TIMING_PHASE_DECODE);
 
     std::vector<int32_t> expert_to_slot(n_total_expert, -1);
     std::vector<int32_t> compact_ids;
@@ -3196,6 +3415,7 @@ extern "C" int ds4_gpu_stream_expert_cache_prepare_selected_batch(
     const uint64_t down_offset = table->down_offset;
     const uint64_t gate_expert_bytes = table->gate_expert_bytes;
     const uint64_t down_expert_bytes = table->down_expert_bytes;
+    cuda_stream_timing_phase_scope timing_phase(CUDA_STREAM_TIMING_PHASE_PREFILL);
 
     std::vector<int32_t> expert_to_slot(n_total_expert, -1);
     std::vector<int32_t> compact_ids;
@@ -3271,6 +3491,7 @@ extern "C" int ds4_gpu_stream_expert_cache_seed_experts(
         return 0;
     }
 
+    cuda_stream_timing_phase_scope timing_phase(CUDA_STREAM_TIMING_PHASE_PREFILL);
     cuda_stream_expert_cache *cache =
         cuda_stream_expert_cache_prepare(gate_expert_bytes,
                                          down_expert_bytes,
