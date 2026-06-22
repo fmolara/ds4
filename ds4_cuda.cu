@@ -40,6 +40,9 @@ enum {
     DS4_CUDA_STREAM_EXPERT_MAX = 61u * 384u
 };
 
+static const uint64_t DS4_CUDA_STREAM_AUTO_TARGET_BYTES = 32ull * 1073741824ull;
+static const uint64_t DS4_CUDA_STREAM_AUTO_MIN_TOTAL_BYTES = 70ull * 1073741824ull;
+
 struct ds4_gpu_tensor {
     void *ptr;
     uint64_t bytes;
@@ -195,6 +198,9 @@ static std::unordered_map<uint64_t, size_t> g_q8_f32_by_offset;
 static cuda_stream_selected_cache g_stream_selected_cache;
 static cuda_stream_expert_cache g_stream_expert_cache;
 static uint32_t g_stream_expert_budget_override;
+static uint32_t g_stream_expert_auto_budget;
+static uint64_t g_stream_expert_auto_budget_bytes;
+static int g_stream_expert_auto_budget_notice;
 static uint32_t g_stream_expert_runtime_cap;
 static uint32_t g_stream_expert_memory_cap_notice;
 static uint64_t g_stream_expert_runtime_gate_bytes;
@@ -1629,7 +1635,9 @@ static void cuda_stream_expert_cache_invalidate(void) {
 
 static uint32_t cuda_stream_expert_cache_requested_budget(void) {
     uint32_t cap = g_stream_expert_budget_override != 0 ?
-        g_stream_expert_budget_override : DS4_CUDA_STREAM_EXPERT_DEFAULT;
+        g_stream_expert_budget_override :
+        (g_stream_expert_auto_budget != 0 ?
+            g_stream_expert_auto_budget : DS4_CUDA_STREAM_EXPERT_DEFAULT);
     const char *env = getenv("DS4_CUDA_STREAMING_EXPERT_CACHE_N");
     if (env && env[0]) {
         char *end = NULL;
@@ -1660,6 +1668,7 @@ static int cuda_stream_expert_cache_budget_visible_to_shared(void) {
     if (g_stream_expert_budget_override != 0) return 1;
     const char *env = getenv("DS4_CUDA_STREAMING_EXPERT_CACHE_N");
     if (env && env[0]) return 1;
+    if (g_stream_expert_auto_budget != 0) return 1;
     env = getenv("DS4_CUDA_ENABLE_STREAMING_EXPERT_HOTLIST");
     if (!env || !env[0]) {
         env = getenv("DS4_CUDA_STREAMING_EXPERT_HOTLIST");
@@ -1763,6 +1772,56 @@ static uint64_t cuda_stream_expert_cache_expert_bytes(
         return 0;
     }
     return gate_expert_bytes * 2ull + down_expert_bytes;
+}
+
+static int cuda_stream_expert_cache_env_budget_set(void) {
+    const char *env = getenv("DS4_CUDA_STREAMING_EXPERT_CACHE_N");
+    return env && env[0];
+}
+
+static uint32_t cuda_stream_expert_cache_auto_budget_for_expert_bytes(
+        uint64_t per_expert_bytes,
+        uint64_t *budget_bytes_out) {
+    if (budget_bytes_out) *budget_bytes_out = 0;
+    if (!g_ssd_streaming_mode ||
+        g_stream_expert_budget_override != 0 ||
+        cuda_stream_expert_cache_env_budget_set() ||
+        per_expert_bytes == 0) {
+        return 0;
+    }
+
+    size_t free_b = 0;
+    size_t total_b = 0;
+    cudaError_t err = cudaMemGetInfo(&free_b, &total_b);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+
+    uint64_t reserve = cuda_stream_expert_cache_reserve_bytes();
+    const uint64_t total_bytes = (uint64_t)total_b;
+    if (total_bytes != 0 && reserve > total_bytes / 2ull) {
+        reserve = total_bytes / 2ull;
+    }
+
+    const uint64_t free_bytes = (uint64_t)free_b;
+    if (free_bytes <= reserve) return 0;
+    const uint64_t usable = free_bytes - reserve;
+    if (total_bytes < DS4_CUDA_STREAM_AUTO_MIN_TOTAL_BYTES &&
+        usable < DS4_CUDA_STREAM_AUTO_TARGET_BYTES) {
+        return 0;
+    }
+
+    uint64_t target_bytes = DS4_CUDA_STREAM_AUTO_TARGET_BYTES;
+    if (target_bytes > usable) target_bytes = usable;
+    uint64_t experts64 = target_bytes / per_expert_bytes;
+    if (experts64 > DS4_CUDA_STREAM_EXPERT_MAX) {
+        experts64 = DS4_CUDA_STREAM_EXPERT_MAX;
+    }
+    if (experts64 == 0) return 0;
+    const uint32_t experts = (uint32_t)experts64;
+    if (budget_bytes_out) *budget_bytes_out = (uint64_t)experts * per_expert_bytes;
+    return experts;
 }
 
 static void cuda_stream_expert_cache_note_size(
@@ -2965,6 +3024,9 @@ extern "C" void ds4_gpu_set_quality(bool quality) {
 
 extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {
     g_ssd_streaming_mode = enabled ? 1 : 0;
+    g_stream_expert_auto_budget = 0;
+    g_stream_expert_auto_budget_bytes = 0;
+    g_stream_expert_auto_budget_notice = 0;
     g_stream_expert_runtime_cap = 0;
     g_stream_expert_runtime_gate_bytes = 0;
     g_stream_expert_runtime_down_bytes = 0;
@@ -2977,6 +3039,9 @@ extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {
 
 extern "C" void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
     g_stream_expert_budget_override = experts;
+    g_stream_expert_auto_budget = 0;
+    g_stream_expert_auto_budget_bytes = 0;
+    g_stream_expert_auto_budget_notice = 0;
     g_stream_expert_runtime_cap = 0;
     g_stream_expert_runtime_gate_bytes = 0;
     g_stream_expert_runtime_down_bytes = 0;
@@ -2986,7 +3051,31 @@ extern "C" void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
 }
 
 extern "C" void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
-    (void)bytes;
+    if (!g_ssd_streaming_mode ||
+        g_stream_expert_budget_override != 0 ||
+        cuda_stream_expert_cache_env_budget_set() ||
+        bytes == 0) {
+        return;
+    }
+
+    uint64_t budget_bytes = 0;
+    const uint32_t budget =
+        cuda_stream_expert_cache_auto_budget_for_expert_bytes(bytes,
+                                                              &budget_bytes);
+    if (budget == 0 || budget_bytes == 0) return;
+
+    g_stream_expert_auto_budget = budget;
+    g_stream_expert_auto_budget_bytes = budget_bytes;
+    g_stream_expert_runtime_cap = 0;
+    g_stream_expert_memory_cap_notice = 0;
+    if (!g_stream_expert_auto_budget_notice) {
+        fprintf(stderr,
+                "ds4: cuda SSD streaming automatic cache budget %.2f GiB / %.2f MiB per expert = %u experts\n",
+                (double)g_stream_expert_auto_budget_bytes / 1073741824.0,
+                (double)bytes / 1048576.0,
+                g_stream_expert_auto_budget);
+        g_stream_expert_auto_budget_notice = 1;
+    }
 }
 
 extern "C" uint64_t ds4_gpu_recommended_working_set_size(void) {
