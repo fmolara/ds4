@@ -232,6 +232,17 @@ static cudaEvent_t g_stream_selected_stage_event[4];
 static uint64_t g_stream_selected_stage_bytes;
 static cudaStream_t g_stream_selected_upload_stream;
 
+enum {
+    CUDA_DECODE_EVENT_BUCKET_SELECTED = 0,
+    CUDA_DECODE_EVENT_BUCKET_ATTENTION = 1,
+    CUDA_DECODE_EVENT_BUCKET_ROUTED_MOE = 2,
+    CUDA_DECODE_EVENT_BUCKET_HEAD = 3,
+    CUDA_DECODE_EVENT_BUCKET_OTHER = 4,
+    CUDA_DECODE_EVENT_BUCKET_COUNT = 5
+};
+
+#define CUDA_DECODE_EVENT_MAX_PENDING 4096
+
 struct cuda_stream_timing_state {
     std::atomic<uint64_t> selected_cache_load_calls;
     std::atomic<uint64_t> selected_expert_slots;
@@ -241,6 +252,10 @@ struct cuda_stream_timing_state {
     std::atomic<uint64_t> direct_loads;
     std::atomic<uint64_t> routed_moe_calls;
     std::atomic<uint64_t> routed_moe_nsec;
+    std::atomic<uint64_t> decode_event_calls;
+    std::atomic<uint64_t> decode_event_nsec;
+    std::atomic<uint64_t> decode_event_bucket_calls[CUDA_DECODE_EVENT_BUCKET_COUNT];
+    std::atomic<uint64_t> decode_event_bucket_nsec[CUDA_DECODE_EVENT_BUCKET_COUNT];
     std::atomic<uint64_t> streamed_copy_calls;
     std::atomic<uint64_t> streamed_copy_bytes;
     std::atomic<uint64_t> staged_read_calls;
@@ -271,6 +286,15 @@ struct cuda_stream_resident_cache_timing {
     std::atomic<uint64_t> last_old_count;
 };
 
+struct cuda_decode_event_pending_record {
+    cudaEvent_t start;
+    cudaEvent_t stop;
+    int allocated;
+    int active;
+    int bucket;
+    int window;
+};
+
 enum {
     CUDA_STREAM_TIMING_PHASE_OTHER = 0,
     CUDA_STREAM_TIMING_PHASE_PREFILL = 1,
@@ -294,12 +318,31 @@ static std::atomic<uint64_t> g_stream_timing_decode_window_end_nsec[DS4_CUDA_STR
 static cuda_stream_hit_origin_timing g_stream_hit_origin_timing;
 static cuda_stream_resident_cache_timing g_stream_resident_cache_timing;
 static std::atomic<int> g_stream_timing_enabled{-1};
+static std::atomic<int> g_decode_event_timing_enabled{-1};
 static std::atomic<uint64_t> g_stream_timing_decode_token_count{0};
 static std::atomic<uint32_t> g_stream_timing_decode_last_layer{UINT32_MAX};
 static __thread int g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
 static __thread int g_stream_timing_current_decode_window = -1;
+static cudaEvent_t g_decode_event_start;
+static cudaEvent_t g_decode_event_stop;
+static int g_decode_event_ready;
+static int g_decode_event_notice_printed;
+static __thread int g_decode_event_active;
+static __thread int g_decode_event_selected_scope_active;
+static __thread int g_decode_event_window = -1;
+static __thread int g_decode_event_next_window = -1;
+static __thread int g_decode_event_record_ok;
+static cuda_decode_event_pending_record g_decode_event_pending[CUDA_DECODE_EVENT_MAX_PENDING];
+static int g_decode_event_pending_drop_notice;
 
 static int cuda_stream_timing_enabled(void);
+static int cuda_decode_event_timing_enabled(void);
+static int cuda_decode_event_timing_ensure(void);
+static int cuda_decode_event_bucket_begin(int bucket);
+static void cuda_decode_event_bucket_end(int slot);
+static void cuda_decode_event_pending_assign_window(int window);
+static void cuda_decode_event_pending_resolve(int resolve_unassigned);
+static void cuda_decode_event_pending_release(void);
 static double cuda_wall_sec(void);
 static uint64_t cuda_stream_timing_now_nsec(void);
 static uint64_t cuda_stream_timing_nsec_since(double t0);
@@ -310,6 +353,9 @@ static void cuda_stream_timing_add_explicit(std::atomic<uint64_t> cuda_stream_ti
                                             int phase,
                                             int window);
 static int cuda_stream_timing_decode_window_for_layer(uint32_t layer);
+static void cuda_decode_event_selected_begin(void);
+static void cuda_decode_event_selected_end(void);
+static const char *cuda_decode_event_bucket_name(int bucket);
 
 struct cuda_stream_timing_phase_scope {
     int previous;
@@ -402,6 +448,27 @@ struct cuda_stream_timing_explicit_accum_scope {
                 cuda_stream_timing_now_nsec(),
                 std::memory_order_relaxed);
         }
+    }
+};
+
+struct cuda_decode_event_selected_scope {
+    int active;
+    cuda_decode_event_selected_scope() : active(0) {
+        cuda_decode_event_selected_begin();
+        active = g_decode_event_selected_scope_active;
+    }
+    ~cuda_decode_event_selected_scope() {
+        if (active) cuda_decode_event_selected_end();
+    }
+};
+
+struct cuda_decode_event_bucket_scope {
+    int slot;
+    explicit cuda_decode_event_bucket_scope(int bucket) : slot(-1) {
+        slot = cuda_decode_event_bucket_begin(bucket);
+    }
+    ~cuda_decode_event_bucket_scope() {
+        if (slot >= 0) cuda_decode_event_bucket_end(slot);
     }
 };
 
@@ -1002,6 +1069,232 @@ static int cuda_stream_timing_enabled(void) {
     return enabled;
 }
 
+static int cuda_decode_event_timing_enabled(void) {
+    if (!cuda_stream_timing_enabled()) return 0;
+    int cached = g_decode_event_timing_enabled.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached;
+    const char *env = getenv("DS4_CUDA_DECODE_EVENT_TIMING");
+    const int enabled = (env && strcmp(env, "1") == 0) ? 1 : 0;
+    int expected = -1;
+    if (!g_decode_event_timing_enabled.compare_exchange_strong(expected,
+                                                               enabled,
+                                                               std::memory_order_relaxed,
+                                                               std::memory_order_relaxed)) {
+        cached = g_decode_event_timing_enabled.load(std::memory_order_relaxed);
+        return cached > 0;
+    }
+    return enabled;
+}
+
+static int cuda_decode_event_timing_ensure(void) {
+    if (g_decode_event_ready) return 1;
+    if (!cuda_decode_event_timing_enabled()) return 0;
+    cudaEvent_t ev[2] = {NULL, NULL};
+    for (uint32_t i = 0; i < 2u; i++) {
+        cudaError_t err = cudaEventCreate(&ev[i]);
+        if (err != cudaSuccess) {
+            for (uint32_t j = 0; j < i; j++) (void)cudaEventDestroy(ev[j]);
+            if (!g_decode_event_notice_printed) {
+                fprintf(stderr,
+                        "ds4: CUDA decode event timing disabled: %s\n",
+                        cudaGetErrorString(err));
+                g_decode_event_notice_printed = 1;
+            }
+            (void)cudaGetLastError();
+            return 0;
+        }
+    }
+    g_decode_event_start = ev[0];
+    g_decode_event_stop = ev[1];
+    g_decode_event_ready = 1;
+    return 1;
+}
+
+static void cuda_decode_event_timing_release(void) {
+    cuda_decode_event_pending_release();
+    if (g_decode_event_start) {
+        (void)cudaEventDestroy(g_decode_event_start);
+        g_decode_event_start = NULL;
+    }
+    if (g_decode_event_stop) {
+        (void)cudaEventDestroy(g_decode_event_stop);
+        g_decode_event_stop = NULL;
+    }
+    g_decode_event_ready = 0;
+}
+
+static uint64_t cuda_decode_event_msec_to_nsec(float ms) {
+    if (!(ms > 0.0f)) return 0;
+    const double nsec = (double)ms * 1000000.0;
+    if (nsec >= (double)UINT64_MAX) return UINT64_MAX;
+    return (uint64_t)(nsec + 0.5);
+}
+
+static const char *cuda_decode_event_bucket_name(int bucket) {
+    switch (bucket) {
+    case CUDA_DECODE_EVENT_BUCKET_SELECTED: return "selected_gpu";
+    case CUDA_DECODE_EVENT_BUCKET_ATTENTION: return "attn_gpu";
+    case CUDA_DECODE_EVENT_BUCKET_ROUTED_MOE: return "moe_gpu";
+    case CUDA_DECODE_EVENT_BUCKET_HEAD: return "head_gpu";
+    case CUDA_DECODE_EVENT_BUCKET_OTHER: return "other_gpu";
+    default: return "unknown_gpu";
+    }
+}
+
+static void cuda_decode_event_bucket_add(int bucket,
+                                         uint64_t calls,
+                                         uint64_t nsec,
+                                         int window) {
+    if (bucket < 0 || bucket >= CUDA_DECODE_EVENT_BUCKET_COUNT) {
+        bucket = CUDA_DECODE_EVENT_BUCKET_OTHER;
+    }
+    if (calls != 0) {
+        g_stream_timing.decode_event_bucket_calls[bucket].fetch_add(
+                calls, std::memory_order_relaxed);
+        g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_DECODE].
+            decode_event_bucket_calls[bucket].fetch_add(calls,
+                                                        std::memory_order_relaxed);
+        if (window >= 0 && window < DS4_CUDA_STREAM_TIMING_MAX_WINDOWS) {
+            g_stream_timing_decode_window[window].
+                decode_event_bucket_calls[bucket].fetch_add(
+                        calls, std::memory_order_relaxed);
+        }
+    }
+    if (nsec != 0) {
+        g_stream_timing.decode_event_bucket_nsec[bucket].fetch_add(
+                nsec, std::memory_order_relaxed);
+        g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_DECODE].
+            decode_event_bucket_nsec[bucket].fetch_add(nsec,
+                                                       std::memory_order_relaxed);
+        if (window >= 0 && window < DS4_CUDA_STREAM_TIMING_MAX_WINDOWS) {
+            g_stream_timing_decode_window[window].
+                decode_event_bucket_nsec[bucket].fetch_add(
+                        nsec, std::memory_order_relaxed);
+        }
+    }
+}
+
+static int cuda_decode_event_pending_slot_ensure(int slot) {
+    if (slot < 0 || slot >= CUDA_DECODE_EVENT_MAX_PENDING) return 0;
+    cuda_decode_event_pending_record *r = &g_decode_event_pending[slot];
+    if (r->allocated) return 1;
+    cudaEvent_t start = NULL;
+    cudaEvent_t stop = NULL;
+    cudaError_t err = cudaEventCreate(&start);
+    if (err == cudaSuccess) err = cudaEventCreate(&stop);
+    if (err != cudaSuccess) {
+        if (start) (void)cudaEventDestroy(start);
+        if (stop) (void)cudaEventDestroy(stop);
+        if (!g_decode_event_notice_printed) {
+            fprintf(stderr,
+                    "ds4: CUDA decode event bucket timing disabled: %s\n",
+                    cudaGetErrorString(err));
+            g_decode_event_notice_printed = 1;
+        }
+        (void)cudaGetLastError();
+        return 0;
+    }
+    r->start = start;
+    r->stop = stop;
+    r->allocated = 1;
+    r->active = 0;
+    return 1;
+}
+
+static int cuda_decode_event_bucket_begin(int bucket) {
+    if (!g_ssd_streaming_mode || !cuda_decode_event_timing_enabled()) return -1;
+    if (bucket < 0 || bucket >= CUDA_DECODE_EVENT_BUCKET_COUNT) {
+        bucket = CUDA_DECODE_EVENT_BUCKET_OTHER;
+    }
+
+    int window = -1;
+    if (g_stream_timing_current_phase == CUDA_STREAM_TIMING_PHASE_DECODE &&
+        g_stream_timing_current_decode_window >= 0 &&
+        g_stream_timing_current_decode_window < DS4_CUDA_STREAM_TIMING_MAX_WINDOWS) {
+        window = g_stream_timing_current_decode_window;
+    } else if (g_decode_event_window >= 0 &&
+               g_decode_event_window < DS4_CUDA_STREAM_TIMING_MAX_WINDOWS) {
+        window = g_decode_event_window;
+    } else if (g_stream_timing_decode_token_count.load(std::memory_order_relaxed) == 0) {
+        return -1;
+    }
+
+    for (int i = 0; i < CUDA_DECODE_EVENT_MAX_PENDING; i++) {
+        cuda_decode_event_pending_record *r = &g_decode_event_pending[i];
+        if (r->active) continue;
+        if (!cuda_decode_event_pending_slot_ensure(i)) return -1;
+        r->bucket = bucket;
+        r->window = window;
+        cudaError_t err = cudaEventRecord(r->start, 0);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -1;
+        }
+        r->active = 1;
+        return i;
+    }
+
+    if (!g_decode_event_pending_drop_notice) {
+        fprintf(stderr,
+                "ds4: CUDA decode event bucket timing dropped records: pending buffer full\n");
+        g_decode_event_pending_drop_notice = 1;
+    }
+    return -1;
+}
+
+static void cuda_decode_event_bucket_end(int slot) {
+    if (slot < 0 || slot >= CUDA_DECODE_EVENT_MAX_PENDING) return;
+    cuda_decode_event_pending_record *r = &g_decode_event_pending[slot];
+    if (!r->allocated || !r->active) return;
+    cudaError_t err = cudaEventRecord(r->stop, 0);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        r->active = 0;
+    }
+}
+
+static void cuda_decode_event_pending_assign_window(int window) {
+    if (window < 0 || window >= DS4_CUDA_STREAM_TIMING_MAX_WINDOWS) return;
+    for (int i = 0; i < CUDA_DECODE_EVENT_MAX_PENDING; i++) {
+        cuda_decode_event_pending_record *r = &g_decode_event_pending[i];
+        if (r->active && r->window < 0) r->window = window;
+    }
+}
+
+static void cuda_decode_event_pending_resolve(int resolve_unassigned) {
+    for (int i = 0; i < CUDA_DECODE_EVENT_MAX_PENDING; i++) {
+        cuda_decode_event_pending_record *r = &g_decode_event_pending[i];
+        if (!r->allocated || !r->active) continue;
+        if (r->window < 0 && !resolve_unassigned) continue;
+        float ms = 0.0f;
+        cudaError_t err = cudaEventElapsedTime(&ms, r->start, r->stop);
+        if (err == cudaSuccess) {
+            const uint64_t nsec = cuda_decode_event_msec_to_nsec(ms);
+            cuda_decode_event_bucket_add(r->bucket, 1, nsec, r->window);
+        } else {
+            (void)cudaGetLastError();
+        }
+        r->active = 0;
+    }
+}
+
+static void cuda_decode_event_pending_release(void) {
+    cuda_decode_event_pending_resolve(1);
+    for (int i = 0; i < CUDA_DECODE_EVENT_MAX_PENDING; i++) {
+        cuda_decode_event_pending_record *r = &g_decode_event_pending[i];
+        if (r->start) {
+            (void)cudaEventDestroy(r->start);
+            r->start = NULL;
+        }
+        if (r->stop) {
+            (void)cudaEventDestroy(r->stop);
+            r->stop = NULL;
+        }
+        r->allocated = 0;
+        r->active = 0;
+    }
+}
+
 static uint64_t cuda_stream_timing_nsec_since(double t0) {
     const double elapsed = cuda_wall_sec() - t0;
     if (elapsed <= 0.0) return 0;
@@ -1040,6 +1333,30 @@ static void cuda_stream_timing_add(std::atomic<uint64_t> cuda_stream_timing_stat
                                     value,
                                     g_stream_timing_current_phase,
                                     g_stream_timing_current_decode_window);
+}
+
+static void cuda_decode_event_selected_begin(void) {
+    g_decode_event_selected_scope_active = 0;
+    if (!cuda_decode_event_timing_enabled()) return;
+    if (g_stream_timing_current_phase != CUDA_STREAM_TIMING_PHASE_DECODE) return;
+    const int window = g_stream_timing_current_decode_window;
+    if (window < 0 || window >= DS4_CUDA_STREAM_TIMING_MAX_WINDOWS) return;
+    cuda_decode_event_pending_assign_window(window);
+    g_decode_event_selected_scope_active = 1;
+}
+
+static void cuda_decode_event_selected_end(void) {
+    if (!g_decode_event_selected_scope_active) {
+        g_decode_event_selected_scope_active = 0;
+        return;
+    }
+    if (g_stream_timing_current_phase == CUDA_STREAM_TIMING_PHASE_DECODE) {
+        const int window = g_stream_timing_current_decode_window;
+        if (window >= 0 && window < DS4_CUDA_STREAM_TIMING_MAX_WINDOWS) {
+            g_decode_event_next_window = window;
+        }
+    }
+    g_decode_event_selected_scope_active = 0;
 }
 
 static int cuda_stream_timing_decode_window_for_layer(uint32_t layer) {
@@ -1176,7 +1493,8 @@ static double cuda_stream_timing_sec(uint64_t nsec) {
 }
 
 static uint64_t cuda_stream_timing_state_sum(const cuda_stream_timing_state *s) {
-    return s->selected_cache_load_calls.load(std::memory_order_relaxed) +
+    uint64_t sum =
+           s->selected_cache_load_calls.load(std::memory_order_relaxed) +
            s->selected_expert_slots.load(std::memory_order_relaxed) +
            s->selected_cache_load_nsec.load(std::memory_order_relaxed) +
            s->cache_hits.load(std::memory_order_relaxed) +
@@ -1184,6 +1502,8 @@ static uint64_t cuda_stream_timing_state_sum(const cuda_stream_timing_state *s) 
            s->direct_loads.load(std::memory_order_relaxed) +
            s->routed_moe_calls.load(std::memory_order_relaxed) +
            s->routed_moe_nsec.load(std::memory_order_relaxed) +
+           s->decode_event_calls.load(std::memory_order_relaxed) +
+           s->decode_event_nsec.load(std::memory_order_relaxed) +
            s->streamed_copy_calls.load(std::memory_order_relaxed) +
            s->streamed_copy_bytes.load(std::memory_order_relaxed) +
            s->staged_read_calls.load(std::memory_order_relaxed) +
@@ -1192,6 +1512,11 @@ static uint64_t cuda_stream_timing_state_sum(const cuda_stream_timing_state *s) 
            s->h2d_upload_bytes.load(std::memory_order_relaxed) +
            s->h2d_upload_enqueue_nsec.load(std::memory_order_relaxed) +
            s->stream_sync_nsec.load(std::memory_order_relaxed);
+    for (int i = 0; i < CUDA_DECODE_EVENT_BUCKET_COUNT; i++) {
+        sum += s->decode_event_bucket_calls[i].load(std::memory_order_relaxed);
+        sum += s->decode_event_bucket_nsec[i].load(std::memory_order_relaxed);
+    }
+    return sum;
 }
 
 static void cuda_stream_timing_print_phase(const char *name,
@@ -1209,6 +1534,24 @@ static void cuda_stream_timing_print_phase(const char *name,
             "    routed MoE: calls=%llu host=%.3f s\n",
             (unsigned long long)s->routed_moe_calls.load(std::memory_order_relaxed),
             cuda_stream_timing_sec(s->routed_moe_nsec.load(std::memory_order_relaxed)));
+    if (cuda_decode_event_timing_enabled() ||
+        s->decode_event_calls.load(std::memory_order_relaxed) != 0) {
+        fprintf(stderr,
+                "    CUDA decode events: calls=%llu gpu=%.3f s\n",
+                (unsigned long long)s->decode_event_calls.load(std::memory_order_relaxed),
+                cuda_stream_timing_sec(s->decode_event_nsec.load(std::memory_order_relaxed)));
+        fprintf(stderr, "    CUDA decode event buckets:");
+        for (int i = 0; i < CUDA_DECODE_EVENT_BUCKET_COUNT; i++) {
+            fprintf(stderr,
+                    " %s=%llu/%.3f s",
+                    cuda_decode_event_bucket_name(i),
+                    (unsigned long long)
+                        s->decode_event_bucket_calls[i].load(std::memory_order_relaxed),
+                    cuda_stream_timing_sec(
+                        s->decode_event_bucket_nsec[i].load(std::memory_order_relaxed)));
+        }
+        fputc('\n', stderr);
+    }
     fprintf(stderr,
             "    staged reads: calls=%llu bytes=%.2f GiB time=%.3f s\n",
             (unsigned long long)s->staged_read_calls.load(std::memory_order_relaxed),
@@ -1226,6 +1569,9 @@ static void cuda_stream_timing_print_decode_windows(void) {
     const uint64_t total_tokens =
         g_stream_timing_decode_token_count.load(std::memory_order_relaxed);
     if (total_tokens == 0) return;
+    const int print_decode_events =
+        cuda_decode_event_timing_enabled() ||
+        g_stream_timing.decode_event_calls.load(std::memory_order_relaxed) != 0;
 
     fprintf(stderr,
             "  decode token windows (%u tokens/window):\n",
@@ -1250,6 +1596,23 @@ static void cuda_stream_timing_print_decode_windows(void) {
         const double elapsed_sec = cuda_stream_timing_sec(elapsed_nsec);
         const double tokens_per_sec =
             elapsed_sec > 0.0 ? (double)tokens / elapsed_sec : 0.0;
+        const double selected_sec =
+            cuda_stream_timing_sec(s->selected_cache_load_nsec.load(std::memory_order_relaxed));
+        const double decode_gpu_sec =
+            cuda_stream_timing_sec(s->decode_event_nsec.load(std::memory_order_relaxed));
+        double bucket_sec[CUDA_DECODE_EVENT_BUCKET_COUNT];
+        double decode_bucket_gpu_sec = 0.0;
+        for (int b = 0; b < CUDA_DECODE_EVENT_BUCKET_COUNT; b++) {
+            bucket_sec[b] =
+                cuda_stream_timing_sec(s->decode_event_bucket_nsec[b].load(
+                                           std::memory_order_relaxed));
+            if (b != CUDA_DECODE_EVENT_BUCKET_SELECTED) {
+                decode_bucket_gpu_sec += bucket_sec[b];
+            }
+        }
+        const double residual_sec =
+            elapsed_sec > selected_sec + decode_bucket_gpu_sec ?
+            elapsed_sec - selected_sec - decode_bucket_gpu_sec : 0.0;
         const uint64_t start =
             (uint64_t)i * DS4_CUDA_STREAM_TIMING_WINDOW_TOKENS + 1u;
         const int overflow =
@@ -1265,26 +1628,54 @@ static void cuda_stream_timing_print_decode_windows(void) {
                     (unsigned long long)start,
                     (unsigned long long)end);
         }
-        fprintf(stderr,
-                "elapsed=%.3f s t/s=%.2f hits=%llu misses=%llu miss=%.1f%% H2D=%.2f GiB staged=%.2f GiB read=%.3f s h2d=%.3f s sync=%.3f s sel=%.3f s moe_host=%.3f s\n",
-                elapsed_sec,
-                tokens_per_sec,
-                (unsigned long long)hits,
-                (unsigned long long)misses,
-                miss_rate,
-                (double)s->h2d_upload_bytes.load(std::memory_order_relaxed) / 1073741824.0,
-                (double)s->staged_read_bytes.load(std::memory_order_relaxed) / 1073741824.0,
-                cuda_stream_timing_sec(s->staged_read_nsec.load(std::memory_order_relaxed)),
-                cuda_stream_timing_sec(s->h2d_upload_enqueue_nsec.load(std::memory_order_relaxed)),
-                cuda_stream_timing_sec(s->stream_sync_nsec.load(std::memory_order_relaxed)),
-                cuda_stream_timing_sec(s->selected_cache_load_nsec.load(std::memory_order_relaxed)),
-                cuda_stream_timing_sec(s->routed_moe_nsec.load(std::memory_order_relaxed)));
+        if (print_decode_events) {
+            fprintf(stderr,
+                    "elapsed=%.3f s t/s=%.2f hits=%llu misses=%llu miss=%.1f%% H2D=%.2f GiB staged=%.2f GiB read=%.3f s h2d=%.3f s sync=%.3f s sel=%.3f s moe_host=%.3f s gpu=%.3f s sel_gpu=%.3f s attn=%.3f s moe_gpu=%.3f s head=%.3f s other_gpu=%.3f s resid=%.3f s\n",
+                    elapsed_sec,
+                    tokens_per_sec,
+                    (unsigned long long)hits,
+                    (unsigned long long)misses,
+                    miss_rate,
+                    (double)s->h2d_upload_bytes.load(std::memory_order_relaxed) / 1073741824.0,
+                    (double)s->staged_read_bytes.load(std::memory_order_relaxed) / 1073741824.0,
+                    cuda_stream_timing_sec(s->staged_read_nsec.load(std::memory_order_relaxed)),
+                    cuda_stream_timing_sec(s->h2d_upload_enqueue_nsec.load(std::memory_order_relaxed)),
+                    cuda_stream_timing_sec(s->stream_sync_nsec.load(std::memory_order_relaxed)),
+                    selected_sec,
+                    cuda_stream_timing_sec(s->routed_moe_nsec.load(std::memory_order_relaxed)),
+                    decode_gpu_sec,
+                    bucket_sec[CUDA_DECODE_EVENT_BUCKET_SELECTED],
+                    bucket_sec[CUDA_DECODE_EVENT_BUCKET_ATTENTION],
+                    bucket_sec[CUDA_DECODE_EVENT_BUCKET_ROUTED_MOE],
+                    bucket_sec[CUDA_DECODE_EVENT_BUCKET_HEAD],
+                    bucket_sec[CUDA_DECODE_EVENT_BUCKET_OTHER],
+                    residual_sec);
+        } else {
+            fprintf(stderr,
+                    "elapsed=%.3f s t/s=%.2f hits=%llu misses=%llu miss=%.1f%% H2D=%.2f GiB staged=%.2f GiB read=%.3f s h2d=%.3f s sync=%.3f s sel=%.3f s moe_host=%.3f s\n",
+                    elapsed_sec,
+                    tokens_per_sec,
+                    (unsigned long long)hits,
+                    (unsigned long long)misses,
+                    miss_rate,
+                    (double)s->h2d_upload_bytes.load(std::memory_order_relaxed) / 1073741824.0,
+                    (double)s->staged_read_bytes.load(std::memory_order_relaxed) / 1073741824.0,
+                    cuda_stream_timing_sec(s->staged_read_nsec.load(std::memory_order_relaxed)),
+                    cuda_stream_timing_sec(s->h2d_upload_enqueue_nsec.load(std::memory_order_relaxed)),
+                    cuda_stream_timing_sec(s->stream_sync_nsec.load(std::memory_order_relaxed)),
+                    selected_sec,
+                    cuda_stream_timing_sec(s->routed_moe_nsec.load(std::memory_order_relaxed)));
+        }
     }
 }
 
 static void cuda_stream_timing_print(void) {
     if (!cuda_stream_timing_enabled()) return;
     fprintf(stderr, "ds4: CUDA stream timing:\n");
+    if (cuda_decode_event_timing_enabled()) {
+        fprintf(stderr,
+                "  decode CUDA event timing: enabled; gpu=default-stream command blocks after selected expert loads; bucket timings are approximate scoped CUDA events, selected_gpu overlaps sel wall time and may miss upload-stream work; diagnostic overhead may perturb timings.\n");
+    }
     cuda_stream_timing_print_phase("prefill",
                                    &g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_PREFILL]);
     cuda_stream_timing_print_phase("decode",
@@ -1341,6 +1732,12 @@ static void cuda_stream_timing_reset_state(cuda_stream_timing_state *s) {
     s->direct_loads.store(0, std::memory_order_relaxed);
     s->routed_moe_calls.store(0, std::memory_order_relaxed);
     s->routed_moe_nsec.store(0, std::memory_order_relaxed);
+    s->decode_event_calls.store(0, std::memory_order_relaxed);
+    s->decode_event_nsec.store(0, std::memory_order_relaxed);
+    for (int i = 0; i < CUDA_DECODE_EVENT_BUCKET_COUNT; i++) {
+        s->decode_event_bucket_calls[i].store(0, std::memory_order_relaxed);
+        s->decode_event_bucket_nsec[i].store(0, std::memory_order_relaxed);
+    }
     s->streamed_copy_calls.store(0, std::memory_order_relaxed);
     s->streamed_copy_bytes.store(0, std::memory_order_relaxed);
     s->staged_read_calls.store(0, std::memory_order_relaxed);
@@ -1373,8 +1770,18 @@ static void cuda_stream_resident_cache_timing_reset(void) {
 
 static void cuda_stream_timing_reset(void) {
     g_stream_timing_enabled.store(-1, std::memory_order_relaxed);
+    g_decode_event_timing_enabled.store(-1, std::memory_order_relaxed);
     g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
     g_stream_timing_current_decode_window = -1;
+    g_decode_event_active = 0;
+    g_decode_event_selected_scope_active = 0;
+    g_decode_event_window = -1;
+    g_decode_event_next_window = -1;
+    g_decode_event_record_ok = 0;
+    g_decode_event_pending_drop_notice = 0;
+    for (int i = 0; i < CUDA_DECODE_EVENT_MAX_PENDING; i++) {
+        g_decode_event_pending[i].active = 0;
+    }
     g_stream_timing_decode_token_count.store(0, std::memory_order_relaxed);
     g_stream_timing_decode_last_layer.store(UINT32_MAX, std::memory_order_relaxed);
     cuda_stream_timing_reset_state(&g_stream_timing);
@@ -3035,6 +3442,7 @@ extern "C" void ds4_gpu_cleanup(void) {
         (void)cudaStreamDestroy(g_model_upload_stream);
         g_model_upload_stream = NULL;
     }
+    cuda_decode_event_timing_release();
     if (g_model_device_owned && g_model_device_base) {
         (void)cudaFree((void *)g_model_device_base);
     }
@@ -3198,7 +3606,25 @@ extern "C" int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
                    "tensor copy");
 }
 
-extern "C" int ds4_gpu_begin_commands(void) { return 1; }
+extern "C" int ds4_gpu_begin_commands(void) {
+    g_decode_event_active = 0;
+    g_decode_event_selected_scope_active = 0;
+    g_decode_event_window = g_decode_event_next_window;
+    g_decode_event_next_window = -1;
+    g_decode_event_record_ok = 0;
+    if (g_ssd_streaming_mode &&
+        cuda_decode_event_timing_enabled() &&
+        cuda_decode_event_timing_ensure()) {
+        cudaError_t err = cudaEventRecord(g_decode_event_start, 0);
+        if (err == cudaSuccess) {
+            g_decode_event_active = 1;
+            g_decode_event_record_ok = 1;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    return 1;
+}
 extern "C" int ds4_gpu_flush_commands(void) { return cuda_ok(cudaDeviceSynchronize(), "flush"); }
 extern "C" int ds4_gpu_signal_selected_readback_ready(uint64_t *event_value) {
     if (event_value) *event_value = 1;
@@ -3215,7 +3641,52 @@ extern "C" int ds4_gpu_wait_selected_readback_ready(uint64_t event_value, const 
 }
 extern "C" int ds4_gpu_end_commands(void) {
     cuda_model_load_progress_finish();
-    return cuda_ok(cudaDeviceSynchronize(), "end commands");
+    cudaError_t event_err = cudaSuccess;
+    const int event_active = g_decode_event_active;
+    const int event_record_ok = g_decode_event_record_ok;
+    const int event_window = g_decode_event_window;
+    if (event_active && event_record_ok) {
+        event_err = cudaEventRecord(g_decode_event_stop, 0);
+        if (event_err != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+    }
+
+    cudaError_t sync_err = cudaDeviceSynchronize();
+    if (sync_err == cudaSuccess &&
+        event_active &&
+        event_record_ok &&
+        event_err == cudaSuccess) {
+        float ms = 0.0f;
+        cudaError_t elapsed_err =
+            cudaEventElapsedTime(&ms,
+                                 g_decode_event_start,
+                                 g_decode_event_stop);
+        if (elapsed_err == cudaSuccess) {
+            const uint64_t nsec = cuda_decode_event_msec_to_nsec(ms);
+            if (event_window >= 0 &&
+                event_window < DS4_CUDA_STREAM_TIMING_MAX_WINDOWS) {
+                cuda_stream_timing_add_explicit(&cuda_stream_timing_state::decode_event_calls,
+                                                1,
+                                                CUDA_STREAM_TIMING_PHASE_DECODE,
+                                                event_window);
+                cuda_stream_timing_add_explicit(&cuda_stream_timing_state::decode_event_nsec,
+                                                nsec,
+                                                CUDA_STREAM_TIMING_PHASE_DECODE,
+                                                event_window);
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    if (sync_err == cudaSuccess && cuda_decode_event_timing_enabled()) {
+        cuda_decode_event_pending_resolve(0);
+    }
+    g_decode_event_active = 0;
+    g_decode_event_selected_scope_active = 0;
+    g_decode_event_window = -1;
+    g_decode_event_record_ok = 0;
+    return cuda_ok(sync_err, "end commands");
 }
 extern "C" int ds4_gpu_synchronize(void) {
     cuda_model_load_progress_finish();
@@ -3650,6 +4121,9 @@ static int cuda_stream_selected_cache_begin_compact_load(
     if (!g_ssd_streaming_mode) return 1;
     cuda_stream_timing_accum_scope timing_load(
             &cuda_stream_timing_state::selected_cache_load_nsec);
+    cuda_decode_event_selected_scope decode_event_selected;
+    cuda_decode_event_bucket_scope decode_event_selected_gpu(
+            CUDA_DECODE_EVENT_BUCKET_SELECTED);
     if (!model_map || !compact_ids || !slot_ids ||
         n_total_expert == 0 ||
         compact_count == 0 || compact_count > n_total_expert ||
@@ -8416,6 +8890,8 @@ extern "C" int ds4_gpu_argmax_tensor(
         ds4_gpu_tensor       *out_idx,
         const ds4_gpu_tensor *logits,
         uint32_t                n_vocab) {
+    cuda_decode_event_bucket_scope decode_event_head(
+            CUDA_DECODE_EVENT_BUCKET_HEAD);
     if (!out_idx || !logits || n_vocab == 0 ||
         out_idx->bytes < sizeof(int32_t) ||
         logits->bytes < (uint64_t)n_vocab * sizeof(float)) {
@@ -8446,7 +8922,15 @@ extern "C" int ds4_gpu_dsv4_topk_mask_tensor(
                                       n_comp, n_tokens, top_k);
     return cuda_ok(cudaGetLastError(), "topk mask launch");
 }
+static int cuda_decode_event_matmul_bucket(uint64_t out_dim, uint64_t n_tok) {
+    return (n_tok == 1 && out_dim >= 32768u) ?
+        CUDA_DECODE_EVENT_BUCKET_HEAD :
+        CUDA_DECODE_EVENT_BUCKET_OTHER;
+}
+
 static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok, const char *label) {
+    cuda_decode_event_bucket_scope decode_event_matmul(
+            cuda_decode_event_matmul_bucket(out_dim, n_tok));
     if (!out || !x || !model_map) return 0;
     uint64_t blocks = (in_dim + 31) / 32;
     if (weight_offset > model_size || out_dim > UINT64_MAX / (blocks * 34)) return 0;
@@ -8587,6 +9071,8 @@ extern "C" int ds4_gpu_matmul_q8_0_pair_tensor(
                cuda_matmul_q8_0_tensor_labeled(out1, model_map, model_size, weight1_offset,
                                                in_dim, out1_dim, x, n_tok, "q8_0_pair1");
     }
+    cuda_decode_event_bucket_scope decode_event_matmul(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     const uint64_t blocks = (in_dim + 31) / 32;
     if (weight0_offset > model_size || weight1_offset > model_size ||
         out0_dim > UINT64_MAX / (blocks * 34) ||
@@ -8714,6 +9200,8 @@ static int cuda_matmul_q8_0_hc_expand_tensor_labeled(
 }
 
 extern "C" int ds4_gpu_matmul_f16_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok) {
+    cuda_decode_event_bucket_scope decode_event_matmul(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !x || !model_map) return 0;
     if (weight_offset > model_size || out_dim > UINT64_MAX / in_dim) return 0;
     uint64_t weight_bytes = out_dim * in_dim * sizeof(uint16_t);
@@ -8800,6 +9288,8 @@ extern "C" int ds4_gpu_matmul_f16_pair_tensor(
                ds4_gpu_matmul_f16_tensor(out1, model_map, model_size, weight1_offset,
                                            in_dim, out_dim, x, n_tok);
     }
+    cuda_decode_event_bucket_scope decode_event_matmul(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (weight0_offset > model_size || weight1_offset > model_size ||
         out_dim > UINT64_MAX / in_dim) {
         return 0;
@@ -8828,6 +9318,8 @@ extern "C" int ds4_gpu_matmul_f16_pair_tensor(
 }
 
 extern "C" int ds4_gpu_matmul_f32_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok) {
+    cuda_decode_event_bucket_scope decode_event_matmul(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !x || !model_map || in_dim == 0 || out_dim == 0 || n_tok == 0) return 0;
     if (weight_offset > model_size || out_dim > UINT64_MAX / in_dim) return 0;
     uint64_t weight_elems = out_dim * in_dim;
@@ -8864,6 +9356,8 @@ extern "C" int ds4_gpu_matmul_f32_tensor(ds4_gpu_tensor *out, const void *model_
 }
 
 extern "C" int ds4_gpu_repeat_hc_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *row, uint32_t n_embd, uint32_t n_hc) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !row || n_embd == 0 || n_hc == 0 ||
         row->bytes < (uint64_t)n_embd * sizeof(float) ||
         out->bytes < (uint64_t)n_embd * n_hc * sizeof(float)) {
@@ -8875,18 +9369,24 @@ extern "C" int ds4_gpu_repeat_hc_tensor(ds4_gpu_tensor *out, const ds4_gpu_tenso
 }
 
 extern "C" int ds4_gpu_rms_norm_plain_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, uint32_t n, float eps) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !x || out->bytes < (uint64_t)n * sizeof(float) ||
         x->bytes < (uint64_t)n * sizeof(float)) return 0;
     rms_norm_plain_kernel<<<1, 256>>>((float *)out->ptr, (const float *)x->ptr, n, 1, eps);
     return cuda_ok(cudaGetLastError(), "rms_norm_plain launch");
 }
 extern "C" int ds4_gpu_rms_norm_plain_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, uint32_t n, uint32_t rows, float eps) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !x || out->bytes < (uint64_t)n * rows * sizeof(float) ||
         x->bytes < (uint64_t)n * rows * sizeof(float)) return 0;
     rms_norm_plain_kernel<<<rows, 256>>>((float *)out->ptr, (const float *)x->ptr, n, rows, eps);
     return cuda_ok(cudaGetLastError(), "rms_norm_plain launch");
 }
 extern "C" int ds4_gpu_rms_norm_weight_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size, uint64_t weight_offset, uint32_t n, float eps) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !x || !model_map || weight_offset > model_size ||
         model_size - weight_offset < (uint64_t)n * sizeof(float) ||
         out->bytes < (uint64_t)n * sizeof(float) ||
@@ -8898,6 +9398,8 @@ extern "C" int ds4_gpu_rms_norm_weight_tensor(ds4_gpu_tensor *out, const ds4_gpu
     return cuda_ok(cudaGetLastError(), "rms_norm_weight launch");
 }
 extern "C" int ds4_gpu_rms_norm_weight_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size, uint64_t weight_offset, uint32_t n, uint32_t rows, float eps) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !x || !model_map || weight_offset > model_size ||
         model_size - weight_offset < (uint64_t)n * sizeof(float) ||
         out->bytes < (uint64_t)n * rows * sizeof(float) ||
@@ -9438,6 +9940,8 @@ extern "C" int ds4_gpu_attention_decode_heads_tensor(
         uint32_t                use_mask,
         uint32_t                n_head,
         uint32_t                head_dim) {
+    cuda_decode_event_bucket_scope decode_event_attention(
+            CUDA_DECODE_EVENT_BUCKET_ATTENTION);
     if (comp_kv_f16 ||
         !heads || !q || !raw_kv || !model_map || n_raw == 0 || raw_cap < n_raw ||
         raw_start >= raw_cap || (n_comp != 0 && !comp_kv) || (use_mask && !comp_mask) ||
@@ -9609,6 +10113,8 @@ static int attention_decode_batch_launch(
         uint32_t                ratio,
         uint32_t                n_head,
         uint32_t                head_dim) {
+    cuda_decode_event_bucket_scope decode_event_attention(
+            CUDA_DECODE_EVENT_BUCKET_ATTENTION);
     if (comp_kv_f16 ||
         !heads || !q || !raw_kv || !model_map || n_tokens == 0 ||
         n_raw == 0 || raw_cap < n_raw || raw_start >= raw_cap ||
@@ -10045,6 +10551,8 @@ extern "C" int ds4_gpu_attention_output_q8_batch_tensor(
         uint64_t                out_dim,
         const ds4_gpu_tensor *heads,
         uint32_t                n_tokens) {
+    cuda_decode_event_bucket_scope decode_event_attention(
+            CUDA_DECODE_EVENT_BUCKET_ATTENTION);
     (void)group_tmp;
     (void)low_tmp;
     if (!out || !low || !heads || !model_map ||
@@ -10205,6 +10713,8 @@ extern "C" int ds4_gpu_attention_output_low_q8_tensor(
         uint64_t                rank,
         uint32_t                n_groups,
         const ds4_gpu_tensor *heads) {
+    cuda_decode_event_bucket_scope decode_event_attention(
+            CUDA_DECODE_EVENT_BUCKET_ATTENTION);
     if (!low || !heads || !model_map || group_dim == 0 || rank == 0 || n_groups == 0) {
         return 0;
     }
@@ -10251,6 +10761,8 @@ extern "C" int ds4_gpu_attention_output_low_q8_tensor(
     return cuda_ok(cudaGetLastError(), "attention_output_low_q8 launch");
 }
 extern "C" int ds4_gpu_swiglu_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *gate, const ds4_gpu_tensor *up, uint32_t n, float clamp, float weight) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !gate || !up ||
         out->bytes < (uint64_t)n * sizeof(float) ||
         gate->bytes < (uint64_t)n * sizeof(float) ||
@@ -10285,6 +10797,8 @@ extern "C" int ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(
            ds4_gpu_swiglu_tensor(mid, gate, up, (uint32_t)out_dim, clamp, 1.0f);
 }
 extern "C" int ds4_gpu_add_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b, uint32_t n) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !a || !b ||
         out->bytes < (uint64_t)n * sizeof(float) ||
         a->bytes < (uint64_t)n * sizeof(float) ||
@@ -10316,6 +10830,8 @@ extern "C" int ds4_gpu_directional_steering_project_tensor(
     return cuda_ok(cudaGetLastError(), "directional steering launch");
 }
 extern "C" int ds4_gpu_router_select_tensor(ds4_gpu_tensor *selected, ds4_gpu_tensor *weights, ds4_gpu_tensor *probs, const void *model_map, uint64_t model_size, uint64_t bias_offset, uint64_t hash_offset, uint32_t hash_rows, uint32_t token, uint32_t n_expert, uint32_t n_expert_used, float expert_weight_scale, uint32_t n_expert_groups, uint32_t n_group_used, bool has_bias, bool hash_mode, const ds4_gpu_tensor *logits) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!selected || !weights || !probs || !logits || !model_map || n_expert_groups > 1u || n_group_used > 0u) return 0;
     if (n_expert != 256u || n_expert_used != 6u || fabsf(expert_weight_scale - 1.5f) > 1.0e-6f) return 0;
     int32_t tok = (int32_t)token;
@@ -10354,6 +10870,8 @@ extern "C" int ds4_gpu_router_select_tensor(ds4_gpu_tensor *selected, ds4_gpu_te
     return ok;
 }
 extern "C" int ds4_gpu_router_select_batch_tensor(ds4_gpu_tensor *selected, ds4_gpu_tensor *weights, ds4_gpu_tensor *probs, const void *model_map, uint64_t model_size, uint64_t bias_offset, uint64_t hash_offset, uint32_t hash_rows, uint32_t n_expert_groups, uint32_t n_group_used, bool has_bias, bool hash_mode, const ds4_gpu_tensor *logits, const ds4_gpu_tensor *tokens, uint32_t n_expert, uint32_t n_expert_used, float expert_weight_scale, uint32_t n_tokens) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (n_expert != 256u || n_expert_used != 6u || fabsf(expert_weight_scale - 1.5f) > 1.0e-6f) return 0;
     if (!selected || !weights || !probs || !logits || !tokens || !model_map || n_tokens == 0 ||
         n_expert_groups > 1u || n_group_used > 0u ||
@@ -13101,6 +13619,8 @@ static int routed_moe_launch(
             timing_phase,
             timing_window,
             timing);
+    cuda_decode_event_bucket_scope decode_event_moe(
+            CUDA_DECODE_EVENT_BUCKET_ROUTED_MOE);
 
     int ok = 1;
     const uint32_t xq_blocks = expert_in_dim / CUDA_QK_K;
@@ -13751,6 +14271,8 @@ extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tens
                              layer_index, n_tokens);
 }
 extern "C" int ds4_gpu_hc_split_sinkhorn_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *mix, const void *model_map, uint64_t model_size, uint64_t scale_offset, uint64_t base_offset, uint32_t n_hc, uint32_t sinkhorn_iters, float eps) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !mix || !model_map || n_hc != 4) return 0;
     const uint64_t mix_bytes = 24ull * sizeof(float);
     if (scale_offset > model_size || model_size - scale_offset < 3ull * sizeof(float) ||
@@ -13769,6 +14291,8 @@ extern "C" int ds4_gpu_hc_split_sinkhorn_tensor(ds4_gpu_tensor *out, const ds4_g
     return cuda_ok(cudaGetLastError(), "hc_split_sinkhorn launch");
 }
 extern "C" int ds4_gpu_hc_weighted_sum_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *residual_hc, const ds4_gpu_tensor *weights, uint32_t n_embd, uint32_t n_hc) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !residual_hc || !weights || n_embd == 0 || n_hc == 0) return 0;
     uint32_t n_tokens = (uint32_t)(out->bytes / ((uint64_t)n_embd * sizeof(float)));
     hc_weighted_sum_kernel<<<((uint64_t)n_embd * n_tokens + 255) / 256, 256>>>(
@@ -13777,6 +14301,8 @@ extern "C" int ds4_gpu_hc_weighted_sum_tensor(ds4_gpu_tensor *out, const ds4_gpu
     return cuda_ok(cudaGetLastError(), "hc_weighted_sum launch");
 }
 extern "C" int ds4_gpu_hc_weighted_sum_split_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *residual_hc, const ds4_gpu_tensor *split, uint32_t n_embd, uint32_t n_hc) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !residual_hc || !split || n_embd == 0 || n_hc == 0) return 0;
     uint32_t n_tokens = (uint32_t)(out->bytes / ((uint64_t)n_embd * sizeof(float)));
     uint32_t stride = (uint32_t)(2u * n_hc + n_hc * n_hc);
@@ -13798,6 +14324,8 @@ extern "C" int ds4_gpu_hc_split_weighted_sum_tensor(
         uint32_t                n_hc,
         uint32_t                sinkhorn_iters,
         float                   eps) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out || !split || !mix || !residual_hc || !model_map ||
         n_embd == 0 || n_hc != 4) {
         return 0;
@@ -13846,6 +14374,8 @@ extern "C" int ds4_gpu_hc_split_weighted_sum_norm_tensor(
         uint32_t                sinkhorn_iters,
         float                   eps,
         float                   norm_eps) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (getenv("DS4_CUDA_DISABLE_HC_SPLIT_NORM_FUSED") == NULL) {
         if (!out || !norm_out || !split || !mix || !residual_hc || !model_map ||
             n_embd == 0 || n_hc != 4) {
@@ -13907,6 +14437,8 @@ extern "C" int ds4_gpu_output_hc_weights_tensor(
         uint64_t                base_offset,
         uint32_t                n_hc,
         float                   eps) {
+    cuda_decode_event_bucket_scope decode_event_head(
+            CUDA_DECODE_EVENT_BUCKET_HEAD);
     if (!out || !pre || !model_map || n_hc == 0) return 0;
     const uint64_t row_bytes = (uint64_t)n_hc * sizeof(float);
     if (row_bytes == 0 || out->bytes < row_bytes || out->bytes % row_bytes != 0 ||
@@ -13931,6 +14463,8 @@ extern "C" int ds4_gpu_output_hc_weights_tensor(
     return cuda_ok(cudaGetLastError(), "output hc weights launch");
 }
 extern "C" int ds4_gpu_hc_expand_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor *block_out, const ds4_gpu_tensor *residual_hc, const ds4_gpu_tensor *post, const ds4_gpu_tensor *comb, uint32_t n_embd, uint32_t n_hc) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out_hc || !block_out || !residual_hc || !post || !comb || n_embd == 0 || n_hc == 0) return 0;
     uint32_t n_tokens = (uint32_t)(out_hc->bytes / ((uint64_t)n_hc * n_embd * sizeof(float)));
     uint64_t n_elem = (uint64_t)n_tokens * n_hc * n_embd;
@@ -13945,6 +14479,8 @@ extern "C" int ds4_gpu_hc_expand_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_te
     return cuda_ok(cudaGetLastError(), "hc_expand launch");
 }
 extern "C" int ds4_gpu_hc_expand_split_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor *block_out, const ds4_gpu_tensor *residual_hc, const ds4_gpu_tensor *split, uint32_t n_embd, uint32_t n_hc) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out_hc || !block_out || !residual_hc || !split || n_embd == 0 || n_hc == 0) return 0;
     uint32_t n_tokens = (uint32_t)(out_hc->bytes / ((uint64_t)n_hc * n_embd * sizeof(float)));
     uint32_t mix_hc = 2u * n_hc + n_hc * n_hc;
@@ -13974,6 +14510,8 @@ extern "C" int ds4_gpu_hc_expand_split_half_tensor(
 }
 
 extern "C" int ds4_gpu_hc_expand_add_split_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor *block_out, const ds4_gpu_tensor *block_add, const ds4_gpu_tensor *residual_hc, const ds4_gpu_tensor *split, uint32_t n_embd, uint32_t n_hc) {
+    cuda_decode_event_bucket_scope decode_event_other(
+            CUDA_DECODE_EVENT_BUCKET_OTHER);
     if (!out_hc || !block_out || !block_add || !residual_hc || !split || n_embd == 0 || n_hc == 0) return 0;
     uint32_t n_tokens = (uint32_t)(out_hc->bytes / ((uint64_t)n_hc * n_embd * sizeof(float)));
     uint32_t mix_hc = 2u * n_hc + n_hc * n_hc;
