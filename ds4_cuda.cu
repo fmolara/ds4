@@ -264,6 +264,9 @@ struct cuda_stream_timing_state {
     std::atomic<uint64_t> h2d_upload_bytes;
     std::atomic<uint64_t> h2d_upload_enqueue_nsec;
     std::atomic<uint64_t> stream_sync_nsec;
+    std::atomic<uint64_t> h2d_upload_sync_calls;
+    std::atomic<uint64_t> h2d_upload_tensor_sync_calls;
+    std::atomic<uint64_t> h2d_upload_expert_sync_calls;
 };
 
 struct cuda_stream_hit_origin_timing {
@@ -487,6 +490,18 @@ static int cuda_model_copy_to_device_streamed(
         uint64_t offset,
         uint64_t bytes,
         const char *what);
+static int cuda_model_copy_expert_miss_to_device_batched(
+        char *gate_dst,
+        char *up_dst,
+        char *down_dst,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t gate_src,
+        uint64_t up_src,
+        uint64_t down_src,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes);
+static int cuda_batch_expert_miss_uploads_enabled(void);
 static uint64_t cuda_model_cache_limit_bytes(void);
 static uint64_t cuda_model_local_model_limit_bytes(void);
 static int cuda_model_cache_limit_explicit(void);
@@ -1511,7 +1526,10 @@ static uint64_t cuda_stream_timing_state_sum(const cuda_stream_timing_state *s) 
            s->staged_read_nsec.load(std::memory_order_relaxed) +
            s->h2d_upload_bytes.load(std::memory_order_relaxed) +
            s->h2d_upload_enqueue_nsec.load(std::memory_order_relaxed) +
-           s->stream_sync_nsec.load(std::memory_order_relaxed);
+           s->stream_sync_nsec.load(std::memory_order_relaxed) +
+           s->h2d_upload_sync_calls.load(std::memory_order_relaxed) +
+           s->h2d_upload_tensor_sync_calls.load(std::memory_order_relaxed) +
+           s->h2d_upload_expert_sync_calls.load(std::memory_order_relaxed);
     for (int i = 0; i < CUDA_DECODE_EVENT_BUCKET_COUNT; i++) {
         sum += s->decode_event_bucket_calls[i].load(std::memory_order_relaxed);
         sum += s->decode_event_bucket_nsec[i].load(std::memory_order_relaxed);
@@ -1558,11 +1576,14 @@ static void cuda_stream_timing_print_phase(const char *name,
             (double)s->staged_read_bytes.load(std::memory_order_relaxed) / 1073741824.0,
             cuda_stream_timing_sec(s->staged_read_nsec.load(std::memory_order_relaxed)));
     fprintf(stderr,
-            "    H2D uploads: calls=%llu bytes=%.2f GiB enqueue=%.3f s sync/wait=%.3f s\n",
+            "    H2D uploads: calls=%llu bytes=%.2f GiB enqueue=%.3f s sync/wait=%.3f s upload_syncs=%llu tensor_syncs=%llu expert_syncs=%llu\n",
             (unsigned long long)s->streamed_copy_calls.load(std::memory_order_relaxed),
             (double)s->h2d_upload_bytes.load(std::memory_order_relaxed) / 1073741824.0,
             cuda_stream_timing_sec(s->h2d_upload_enqueue_nsec.load(std::memory_order_relaxed)),
-            cuda_stream_timing_sec(s->stream_sync_nsec.load(std::memory_order_relaxed)));
+            cuda_stream_timing_sec(s->stream_sync_nsec.load(std::memory_order_relaxed)),
+            (unsigned long long)s->h2d_upload_sync_calls.load(std::memory_order_relaxed),
+            (unsigned long long)s->h2d_upload_tensor_sync_calls.load(std::memory_order_relaxed),
+            (unsigned long long)s->h2d_upload_expert_sync_calls.load(std::memory_order_relaxed));
 }
 
 static void cuda_stream_timing_print_decode_windows(void) {
@@ -1746,6 +1767,9 @@ static void cuda_stream_timing_reset_state(cuda_stream_timing_state *s) {
     s->h2d_upload_bytes.store(0, std::memory_order_relaxed);
     s->h2d_upload_enqueue_nsec.store(0, std::memory_order_relaxed);
     s->stream_sync_nsec.store(0, std::memory_order_relaxed);
+    s->h2d_upload_sync_calls.store(0, std::memory_order_relaxed);
+    s->h2d_upload_tensor_sync_calls.store(0, std::memory_order_relaxed);
+    s->h2d_upload_expert_sync_calls.store(0, std::memory_order_relaxed);
 }
 
 static void cuda_stream_hit_origin_timing_reset(void) {
@@ -3121,25 +3145,43 @@ static int cuda_stream_expert_cache_load_slot(
     const uint8_t evicted_origin =
         cache->slots[slot].valid ? cache->slots[slot].origin :
                                    CUDA_STREAM_EXPERT_ORIGIN_UNKNOWN;
-    if (!cuda_model_copy_to_device_streamed(cache->gate_ptr + gate_dst,
-                                            model_map,
-                                            model_size,
-                                            gate_src,
-                                            gate_expert_bytes,
-                                            "cached moe_gate") ||
-        !cuda_model_copy_to_device_streamed(cache->up_ptr + gate_dst,
-                                            model_map,
-                                            model_size,
-                                            up_src,
-                                            gate_expert_bytes,
-                                            "cached moe_up") ||
-        !cuda_model_copy_to_device_streamed(cache->down_ptr + down_dst,
-                                            model_map,
-                                            model_size,
-                                            down_src,
-                                            down_expert_bytes,
-                                            "cached moe_down")) {
-        return 0;
+    int loaded = 0;
+    if (cuda_batch_expert_miss_uploads_enabled()) {
+        const int batch_ok =
+            cuda_model_copy_expert_miss_to_device_batched(cache->gate_ptr + gate_dst,
+                                                          cache->up_ptr + gate_dst,
+                                                          cache->down_ptr + down_dst,
+                                                          model_map,
+                                                          model_size,
+                                                          gate_src,
+                                                          up_src,
+                                                          down_src,
+                                                          gate_expert_bytes,
+                                                          down_expert_bytes);
+        if (batch_ok == 0) return 0;
+        loaded = batch_ok > 0;
+    }
+    if (!loaded) {
+        if (!cuda_model_copy_to_device_streamed(cache->gate_ptr + gate_dst,
+                                                model_map,
+                                                model_size,
+                                                gate_src,
+                                                gate_expert_bytes,
+                                                "cached moe_gate") ||
+            !cuda_model_copy_to_device_streamed(cache->up_ptr + gate_dst,
+                                                model_map,
+                                                model_size,
+                                                up_src,
+                                                gate_expert_bytes,
+                                                "cached moe_up") ||
+            !cuda_model_copy_to_device_streamed(cache->down_ptr + down_dst,
+                                                model_map,
+                                                model_size,
+                                                down_src,
+                                                down_expert_bytes,
+                                                "cached moe_down")) {
+            return 0;
+        }
     }
     cuda_stream_timing_note_evicted_origin(evicted_origin);
     cuda_stream_expert_cache_slot &entry = cache->slots[slot];
@@ -3240,6 +3282,47 @@ static int cuda_stream_layer_expert_ranges_valid(
         fprintf(stderr,
                 "ds4: CUDA streaming %s expert range outside model map\n",
                 what ? what : "selected");
+        return 0;
+    }
+    return 1;
+}
+
+static int cuda_batch_expert_miss_uploads_enabled(void) {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v >= 0) return v;
+    const int enabled =
+        getenv("DS4_CUDA_BATCH_EXPERT_MISS_UPLOADS") != NULL ? 1 : 0;
+    int expected = -1;
+    if (cached.compare_exchange_strong(expected,
+                                       enabled,
+                                       std::memory_order_relaxed)) {
+        return enabled;
+    }
+    return cached.load(std::memory_order_relaxed);
+}
+
+static int cuda_stream_selected_upload_sync(const char *what,
+                                            int expert_batch_sync) {
+    const int timing = cuda_stream_timing_enabled();
+    const double t_sync = timing ? cuda_wall_sec() : 0.0;
+    cudaError_t err = cudaStreamSynchronize(g_stream_selected_upload_stream);
+    if (timing) {
+        cuda_stream_timing_add(&cuda_stream_timing_state::stream_sync_nsec,
+                               cuda_stream_timing_nsec_since(t_sync));
+        cuda_stream_timing_add(&cuda_stream_timing_state::h2d_upload_sync_calls,
+                               1);
+        cuda_stream_timing_add(expert_batch_sync ?
+                                   &cuda_stream_timing_state::h2d_upload_expert_sync_calls :
+                                   &cuda_stream_timing_state::h2d_upload_tensor_sync_calls,
+                               1);
+    }
+    if (err != cudaSuccess) {
+        fprintf(stderr,
+                "ds4: CUDA streaming selected upload sync failed for %s: %s\n",
+                what ? what : "expert",
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
         return 0;
     }
     return 1;
@@ -3356,21 +3439,133 @@ static int cuda_model_copy_to_device_streamed(
         chunk_idx++;
     }
 
-    const double t_sync = timing ? cuda_wall_sec() : 0.0;
-    err = cudaStreamSynchronize(g_stream_selected_upload_stream);
+    return cuda_stream_selected_upload_sync(what, 0);
+}
+
+static int cuda_model_enqueue_one_chunk_streamed(
+        char *dst,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t offset,
+        uint64_t bytes,
+        const char *what,
+        uint64_t stage_slot) {
+    if (!dst || !model_map || offset > model_size || bytes > model_size - offset ||
+        bytes == 0 || stage_slot >= 4) {
+        return 0;
+    }
+    const int timing = cuda_stream_timing_enabled();
     if (timing) {
-        cuda_stream_timing_add(&cuda_stream_timing_state::stream_sync_nsec,
-                               cuda_stream_timing_nsec_since(t_sync));
+        cuda_stream_timing_add(&cuda_stream_timing_state::streamed_copy_calls, 1);
+        cuda_stream_timing_add(&cuda_stream_timing_state::streamed_copy_bytes, bytes);
+    }
+
+    const char *payload = NULL;
+    if (!cuda_model_stage_read(g_stream_selected_stage[stage_slot],
+                               g_stream_selected_stage_bytes,
+                               offset,
+                               bytes,
+                               &payload)) {
+        fprintf(stderr,
+                "ds4: CUDA streaming selected read failed for %s: %s\n",
+                what ? what : "expert",
+                strerror(errno));
+        return 0;
+    }
+
+    const double t_copy = timing ? cuda_wall_sec() : 0.0;
+    cudaError_t err = cudaMemcpyAsync(dst,
+                                      payload,
+                                      (size_t)bytes,
+                                      cudaMemcpyHostToDevice,
+                                      g_stream_selected_upload_stream);
+    if (timing) {
+        cuda_stream_timing_add(&cuda_stream_timing_state::h2d_upload_enqueue_nsec,
+                               cuda_stream_timing_nsec_since(t_copy));
+        if (err == cudaSuccess) {
+            cuda_stream_timing_add(&cuda_stream_timing_state::h2d_upload_bytes,
+                                   bytes);
+        }
     }
     if (err != cudaSuccess) {
         fprintf(stderr,
-                "ds4: CUDA streaming selected upload sync failed for %s: %s\n",
+                "ds4: CUDA streaming selected copy failed for %s: %s\n",
                 what ? what : "expert",
                 cudaGetErrorString(err));
         (void)cudaGetLastError();
         return 0;
     }
+    err = cudaEventRecord(g_stream_selected_stage_event[stage_slot],
+                          g_stream_selected_upload_stream);
+    if (err != cudaSuccess) {
+        fprintf(stderr,
+                "ds4: CUDA streaming selected staging record failed for %s: %s\n",
+                what ? what : "expert",
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+    cuda_model_drop_file_pages(offset, bytes);
+    cuda_model_discard_source_pages(model_map, model_size, offset, bytes);
     return 1;
+}
+
+static int cuda_model_copy_expert_miss_to_device_batched(
+        char *gate_dst,
+        char *up_dst,
+        char *down_dst,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t gate_src,
+        uint64_t up_src,
+        uint64_t down_src,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes) {
+    if (g_model_fd < 0 ||
+        (g_model_fd_host_base != NULL && model_map != g_model_fd_host_base)) {
+        return -1;
+    }
+    const uint64_t chunk = cuda_model_copy_chunk_bytes();
+    if (gate_expert_bytes > chunk || down_expert_bytes > chunk) {
+        return -1;
+    }
+    const uint64_t stage_bytes =
+        chunk + (g_model_direct_align > 1 ? g_model_direct_align : 1);
+    if (!cuda_stream_selected_stage_pool_alloc(stage_bytes)) return 0;
+
+    int enqueued = 0;
+    if (!cuda_model_enqueue_one_chunk_streamed(gate_dst,
+                                               model_map,
+                                               model_size,
+                                               gate_src,
+                                               gate_expert_bytes,
+                                               "batched cached moe_gate",
+                                               0)) {
+        return 0;
+    }
+    enqueued = 1;
+    if (!cuda_model_enqueue_one_chunk_streamed(up_dst,
+                                               model_map,
+                                               model_size,
+                                               up_src,
+                                               gate_expert_bytes,
+                                               "batched cached moe_up",
+                                               1)) {
+        if (enqueued) (void)cuda_stream_selected_upload_sync("batched cached moe failure", 1);
+        return 0;
+    }
+    if (!cuda_model_enqueue_one_chunk_streamed(down_dst,
+                                               model_map,
+                                               model_size,
+                                               down_src,
+                                               down_expert_bytes,
+                                               "batched cached moe_down",
+                                               2)) {
+        (void)cuda_stream_selected_upload_sync("batched cached moe failure", 1);
+        return 0;
+    }
+
+    return cuda_stream_selected_upload_sync("batched cached moe expert", 1);
 }
 
 static int cublas_ok(cublasStatus_t st, const char *what) {
