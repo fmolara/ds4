@@ -235,9 +235,12 @@ static cudaStream_t g_stream_selected_upload_stream;
 struct cuda_stream_timing_state {
     std::atomic<uint64_t> selected_cache_load_calls;
     std::atomic<uint64_t> selected_expert_slots;
+    std::atomic<uint64_t> selected_cache_load_nsec;
     std::atomic<uint64_t> cache_hits;
     std::atomic<uint64_t> cache_misses;
     std::atomic<uint64_t> direct_loads;
+    std::atomic<uint64_t> routed_moe_calls;
+    std::atomic<uint64_t> routed_moe_nsec;
     std::atomic<uint64_t> streamed_copy_calls;
     std::atomic<uint64_t> streamed_copy_bytes;
     std::atomic<uint64_t> staged_read_calls;
@@ -297,7 +300,15 @@ static __thread int g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTH
 static __thread int g_stream_timing_current_decode_window = -1;
 
 static int cuda_stream_timing_enabled(void);
+static double cuda_wall_sec(void);
 static uint64_t cuda_stream_timing_now_nsec(void);
+static uint64_t cuda_stream_timing_nsec_since(double t0);
+static void cuda_stream_timing_add(std::atomic<uint64_t> cuda_stream_timing_state::*field,
+                                   uint64_t value);
+static void cuda_stream_timing_add_explicit(std::atomic<uint64_t> cuda_stream_timing_state::*field,
+                                            uint64_t value,
+                                            int phase,
+                                            int window);
 static int cuda_stream_timing_decode_window_for_layer(uint32_t layer);
 
 struct cuda_stream_timing_phase_scope {
@@ -336,6 +347,60 @@ struct cuda_stream_timing_decode_window_scope {
                     std::memory_order_relaxed);
             }
             g_stream_timing_current_decode_window = previous;
+        }
+    }
+};
+
+struct cuda_stream_timing_accum_scope {
+    std::atomic<uint64_t> cuda_stream_timing_state::*field;
+    double start;
+    int active;
+    explicit cuda_stream_timing_accum_scope(
+            std::atomic<uint64_t> cuda_stream_timing_state::*field_) :
+        field(field_),
+        start(0.0),
+        active(0) {
+        if (cuda_stream_timing_enabled()) {
+            start = cuda_wall_sec();
+            active = 1;
+        }
+    }
+    ~cuda_stream_timing_accum_scope() {
+        if (active) {
+            cuda_stream_timing_add(field, cuda_stream_timing_nsec_since(start));
+        }
+    }
+};
+
+struct cuda_stream_timing_explicit_accum_scope {
+    std::atomic<uint64_t> cuda_stream_timing_state::*field;
+    double start;
+    int phase;
+    int window;
+    int active;
+    cuda_stream_timing_explicit_accum_scope(
+            std::atomic<uint64_t> cuda_stream_timing_state::*field_,
+            int phase_,
+            int window_,
+            int active_) :
+        field(field_),
+        start(0.0),
+        phase(phase_),
+        window(window_),
+        active(active_) {
+        if (active) start = cuda_wall_sec();
+    }
+    ~cuda_stream_timing_explicit_accum_scope() {
+        if (!active) return;
+        cuda_stream_timing_add_explicit(field,
+                                        cuda_stream_timing_nsec_since(start),
+                                        phase,
+                                        window);
+        if (phase == CUDA_STREAM_TIMING_PHASE_DECODE &&
+            window >= 0 && window < DS4_CUDA_STREAM_TIMING_MAX_WINDOWS) {
+            g_stream_timing_decode_window_end_nsec[window].store(
+                cuda_stream_timing_now_nsec(),
+                std::memory_order_relaxed);
         }
     }
 };
@@ -951,22 +1016,30 @@ static uint64_t cuda_stream_timing_now_nsec(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-static void cuda_stream_timing_add(std::atomic<uint64_t> cuda_stream_timing_state::*field,
-                                   uint64_t value) {
+static void cuda_stream_timing_add_explicit(std::atomic<uint64_t> cuda_stream_timing_state::*field,
+                                            uint64_t value,
+                                            int phase,
+                                            int window) {
     if (value == 0) return;
     (g_stream_timing.*field).fetch_add(value, std::memory_order_relaxed);
-    int phase = g_stream_timing_current_phase;
     if (phase < 0 || phase >= CUDA_STREAM_TIMING_PHASE_COUNT) {
         phase = CUDA_STREAM_TIMING_PHASE_OTHER;
     }
     (g_stream_timing_phase[phase].*field).fetch_add(value, std::memory_order_relaxed);
     if (phase == CUDA_STREAM_TIMING_PHASE_DECODE) {
-        int window = g_stream_timing_current_decode_window;
         if (window >= 0 && window < DS4_CUDA_STREAM_TIMING_MAX_WINDOWS) {
             (g_stream_timing_decode_window[window].*field).fetch_add(value,
                                                                      std::memory_order_relaxed);
         }
     }
+}
+
+static void cuda_stream_timing_add(std::atomic<uint64_t> cuda_stream_timing_state::*field,
+                                   uint64_t value) {
+    cuda_stream_timing_add_explicit(field,
+                                    value,
+                                    g_stream_timing_current_phase,
+                                    g_stream_timing_current_decode_window);
 }
 
 static int cuda_stream_timing_decode_window_for_layer(uint32_t layer) {
@@ -1105,9 +1178,12 @@ static double cuda_stream_timing_sec(uint64_t nsec) {
 static uint64_t cuda_stream_timing_state_sum(const cuda_stream_timing_state *s) {
     return s->selected_cache_load_calls.load(std::memory_order_relaxed) +
            s->selected_expert_slots.load(std::memory_order_relaxed) +
+           s->selected_cache_load_nsec.load(std::memory_order_relaxed) +
            s->cache_hits.load(std::memory_order_relaxed) +
            s->cache_misses.load(std::memory_order_relaxed) +
            s->direct_loads.load(std::memory_order_relaxed) +
+           s->routed_moe_calls.load(std::memory_order_relaxed) +
+           s->routed_moe_nsec.load(std::memory_order_relaxed) +
            s->streamed_copy_calls.load(std::memory_order_relaxed) +
            s->streamed_copy_bytes.load(std::memory_order_relaxed) +
            s->staged_read_calls.load(std::memory_order_relaxed) +
@@ -1122,12 +1198,17 @@ static void cuda_stream_timing_print_phase(const char *name,
                                            const cuda_stream_timing_state *s) {
     fprintf(stderr, "  %s:\n", name);
     fprintf(stderr,
-            "    selected cache loads: calls=%llu slots=%llu hits=%llu misses=%llu direct=%llu\n",
+            "    selected cache loads: calls=%llu slots=%llu hits=%llu misses=%llu direct=%llu time=%.3f s\n",
             (unsigned long long)s->selected_cache_load_calls.load(std::memory_order_relaxed),
             (unsigned long long)s->selected_expert_slots.load(std::memory_order_relaxed),
             (unsigned long long)s->cache_hits.load(std::memory_order_relaxed),
             (unsigned long long)s->cache_misses.load(std::memory_order_relaxed),
-            (unsigned long long)s->direct_loads.load(std::memory_order_relaxed));
+            (unsigned long long)s->direct_loads.load(std::memory_order_relaxed),
+            cuda_stream_timing_sec(s->selected_cache_load_nsec.load(std::memory_order_relaxed)));
+    fprintf(stderr,
+            "    routed MoE: calls=%llu host=%.3f s\n",
+            (unsigned long long)s->routed_moe_calls.load(std::memory_order_relaxed),
+            cuda_stream_timing_sec(s->routed_moe_nsec.load(std::memory_order_relaxed)));
     fprintf(stderr,
             "    staged reads: calls=%llu bytes=%.2f GiB time=%.3f s\n",
             (unsigned long long)s->staged_read_calls.load(std::memory_order_relaxed),
@@ -1185,7 +1266,7 @@ static void cuda_stream_timing_print_decode_windows(void) {
                     (unsigned long long)end);
         }
         fprintf(stderr,
-                "elapsed=%.3f s t/s=%.2f hits=%llu misses=%llu miss=%.1f%% H2D=%.2f GiB staged=%.2f GiB read=%.3f s h2d=%.3f s sync=%.3f s\n",
+                "elapsed=%.3f s t/s=%.2f hits=%llu misses=%llu miss=%.1f%% H2D=%.2f GiB staged=%.2f GiB read=%.3f s h2d=%.3f s sync=%.3f s sel=%.3f s moe_host=%.3f s\n",
                 elapsed_sec,
                 tokens_per_sec,
                 (unsigned long long)hits,
@@ -1195,7 +1276,9 @@ static void cuda_stream_timing_print_decode_windows(void) {
                 (double)s->staged_read_bytes.load(std::memory_order_relaxed) / 1073741824.0,
                 cuda_stream_timing_sec(s->staged_read_nsec.load(std::memory_order_relaxed)),
                 cuda_stream_timing_sec(s->h2d_upload_enqueue_nsec.load(std::memory_order_relaxed)),
-                cuda_stream_timing_sec(s->stream_sync_nsec.load(std::memory_order_relaxed)));
+                cuda_stream_timing_sec(s->stream_sync_nsec.load(std::memory_order_relaxed)),
+                cuda_stream_timing_sec(s->selected_cache_load_nsec.load(std::memory_order_relaxed)),
+                cuda_stream_timing_sec(s->routed_moe_nsec.load(std::memory_order_relaxed)));
     }
 }
 
@@ -1252,9 +1335,12 @@ static void cuda_stream_timing_print(void) {
 static void cuda_stream_timing_reset_state(cuda_stream_timing_state *s) {
     s->selected_cache_load_calls.store(0, std::memory_order_relaxed);
     s->selected_expert_slots.store(0, std::memory_order_relaxed);
+    s->selected_cache_load_nsec.store(0, std::memory_order_relaxed);
     s->cache_hits.store(0, std::memory_order_relaxed);
     s->cache_misses.store(0, std::memory_order_relaxed);
     s->direct_loads.store(0, std::memory_order_relaxed);
+    s->routed_moe_calls.store(0, std::memory_order_relaxed);
+    s->routed_moe_nsec.store(0, std::memory_order_relaxed);
     s->streamed_copy_calls.store(0, std::memory_order_relaxed);
     s->streamed_copy_bytes.store(0, std::memory_order_relaxed);
     s->staged_read_calls.store(0, std::memory_order_relaxed);
@@ -3562,6 +3648,8 @@ static int cuda_stream_selected_cache_begin_compact_load(
     cuda_model_load_progress_finish();
 
     if (!g_ssd_streaming_mode) return 1;
+    cuda_stream_timing_accum_scope timing_load(
+            &cuda_stream_timing_state::selected_cache_load_nsec);
     if (!model_map || !compact_ids || !slot_ids ||
         n_total_expert == 0 ||
         compact_count == 0 || compact_count > n_total_expert ||
@@ -12988,6 +13076,31 @@ static int routed_moe_launch(
         ? g_stream_selected_cache.down_ptr
         : cuda_model_range_ptr(model_map, down_offset, down_bytes, "moe_down");
     if (!gate_w || !up_w || !down_w) return 0;
+
+    const int timing = cuda_stream_timing_enabled() && g_ssd_streaming_mode;
+    int timing_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
+    int timing_window = -1;
+    if (timing) {
+        timing_phase = g_stream_timing_current_phase;
+        if (timing_phase <= CUDA_STREAM_TIMING_PHASE_OTHER ||
+            timing_phase >= CUDA_STREAM_TIMING_PHASE_COUNT) {
+            timing_phase = n_tokens == 1u ?
+                CUDA_STREAM_TIMING_PHASE_DECODE :
+                CUDA_STREAM_TIMING_PHASE_PREFILL;
+        }
+        if (timing_phase == CUDA_STREAM_TIMING_PHASE_DECODE) {
+            timing_window = cuda_stream_timing_decode_window_for_layer(layer_index);
+        }
+        cuda_stream_timing_add_explicit(&cuda_stream_timing_state::routed_moe_calls,
+                                        1,
+                                        timing_phase,
+                                        timing_window);
+    }
+    cuda_stream_timing_explicit_accum_scope timing_moe(
+            &cuda_stream_timing_state::routed_moe_nsec,
+            timing_phase,
+            timing_window,
+            timing);
 
     int ok = 1;
     const uint32_t xq_blocks = expert_in_dim / CUDA_QK_K;
