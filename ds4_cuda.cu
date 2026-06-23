@@ -286,6 +286,8 @@ static cuda_stream_timing_state g_stream_timing;
 static cuda_stream_timing_state g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_COUNT];
 static cuda_stream_timing_state g_stream_timing_decode_window[DS4_CUDA_STREAM_TIMING_MAX_WINDOWS];
 static std::atomic<uint64_t> g_stream_timing_decode_window_tokens[DS4_CUDA_STREAM_TIMING_MAX_WINDOWS];
+static std::atomic<uint64_t> g_stream_timing_decode_window_start_nsec[DS4_CUDA_STREAM_TIMING_MAX_WINDOWS];
+static std::atomic<uint64_t> g_stream_timing_decode_window_end_nsec[DS4_CUDA_STREAM_TIMING_MAX_WINDOWS];
 static cuda_stream_hit_origin_timing g_stream_hit_origin_timing;
 static cuda_stream_resident_cache_timing g_stream_resident_cache_timing;
 static std::atomic<int> g_stream_timing_enabled{-1};
@@ -295,6 +297,7 @@ static __thread int g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTH
 static __thread int g_stream_timing_current_decode_window = -1;
 
 static int cuda_stream_timing_enabled(void);
+static uint64_t cuda_stream_timing_now_nsec(void);
 static int cuda_stream_timing_decode_window_for_layer(uint32_t layer);
 
 struct cuda_stream_timing_phase_scope {
@@ -313,18 +316,27 @@ struct cuda_stream_timing_phase_scope {
 
 struct cuda_stream_timing_decode_window_scope {
     int previous;
+    int window;
     int active;
     explicit cuda_stream_timing_decode_window_scope(uint32_t layer) :
         previous(g_stream_timing_current_decode_window),
+        window(-1),
         active(0) {
         if (cuda_stream_timing_enabled()) {
-            g_stream_timing_current_decode_window =
-                cuda_stream_timing_decode_window_for_layer(layer);
+            window = cuda_stream_timing_decode_window_for_layer(layer);
+            g_stream_timing_current_decode_window = window;
             active = 1;
         }
     }
     ~cuda_stream_timing_decode_window_scope() {
-        if (active) g_stream_timing_current_decode_window = previous;
+        if (active) {
+            if (window >= 0 && window < DS4_CUDA_STREAM_TIMING_MAX_WINDOWS) {
+                g_stream_timing_decode_window_end_nsec[window].store(
+                    cuda_stream_timing_now_nsec(),
+                    std::memory_order_relaxed);
+            }
+            g_stream_timing_current_decode_window = previous;
+        }
     }
 };
 
@@ -932,6 +944,13 @@ static uint64_t cuda_stream_timing_nsec_since(double t0) {
     return (uint64_t)(elapsed * 1.0e9 + 0.5);
 }
 
+static uint64_t cuda_stream_timing_now_nsec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if ((uint64_t)ts.tv_sec > UINT64_MAX / 1000000000ull) return UINT64_MAX;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 static void cuda_stream_timing_add(std::atomic<uint64_t> cuda_stream_timing_state::*field,
                                    uint64_t value) {
     if (value == 0) return;
@@ -951,6 +970,7 @@ static void cuda_stream_timing_add(std::atomic<uint64_t> cuda_stream_timing_stat
 }
 
 static int cuda_stream_timing_decode_window_for_layer(uint32_t layer) {
+    const uint64_t now_nsec = cuda_stream_timing_now_nsec();
     const uint32_t last =
         g_stream_timing_decode_last_layer.exchange(layer, std::memory_order_relaxed);
     uint64_t token_count =
@@ -962,6 +982,17 @@ static int cuda_stream_timing_decode_window_for_layer(uint32_t layer) {
         token_index =
             g_stream_timing_decode_token_count.fetch_add(1, std::memory_order_relaxed);
         new_token = 1;
+        if (token_index != 0 &&
+            token_index % DS4_CUDA_STREAM_TIMING_WINDOW_TOKENS == 0) {
+            uint64_t prev_window64 =
+                (token_index - 1u) / DS4_CUDA_STREAM_TIMING_WINDOW_TOKENS;
+            if (prev_window64 >= DS4_CUDA_STREAM_TIMING_MAX_WINDOWS) {
+                prev_window64 = DS4_CUDA_STREAM_TIMING_MAX_WINDOWS - 1u;
+            }
+            g_stream_timing_decode_window_end_nsec[(uint32_t)prev_window64].store(
+                now_nsec,
+                std::memory_order_relaxed);
+        }
     }
 
     uint64_t window64 = token_index / DS4_CUDA_STREAM_TIMING_WINDOW_TOKENS;
@@ -973,6 +1004,12 @@ static int cuda_stream_timing_decode_window_for_layer(uint32_t layer) {
         g_stream_timing_decode_window_tokens[window].fetch_add(1,
                                                                std::memory_order_relaxed);
     }
+    uint64_t expected = 0;
+    g_stream_timing_decode_window_start_nsec[window].compare_exchange_strong(
+        expected,
+        now_nsec,
+        std::memory_order_relaxed,
+        std::memory_order_relaxed);
     return (int)window;
 }
 
@@ -1123,6 +1160,15 @@ static void cuda_stream_timing_print_decode_windows(void) {
         const uint64_t routed = hits + misses;
         const double miss_rate = routed ?
             ((double)misses * 100.0 / (double)routed) : 0.0;
+        const uint64_t start_nsec =
+            g_stream_timing_decode_window_start_nsec[i].load(std::memory_order_relaxed);
+        const uint64_t end_nsec =
+            g_stream_timing_decode_window_end_nsec[i].load(std::memory_order_relaxed);
+        const uint64_t elapsed_nsec =
+            end_nsec > start_nsec ? end_nsec - start_nsec : 0;
+        const double elapsed_sec = cuda_stream_timing_sec(elapsed_nsec);
+        const double tokens_per_sec =
+            elapsed_sec > 0.0 ? (double)tokens / elapsed_sec : 0.0;
         const uint64_t start =
             (uint64_t)i * DS4_CUDA_STREAM_TIMING_WINDOW_TOKENS + 1u;
         const int overflow =
@@ -1139,7 +1185,9 @@ static void cuda_stream_timing_print_decode_windows(void) {
                     (unsigned long long)end);
         }
         fprintf(stderr,
-                "hits=%llu misses=%llu miss=%.1f%% H2D=%.2f GiB staged=%.2f GiB read=%.3f s h2d=%.3f s sync=%.3f s\n",
+                "elapsed=%.3f s t/s=%.2f hits=%llu misses=%llu miss=%.1f%% H2D=%.2f GiB staged=%.2f GiB read=%.3f s h2d=%.3f s sync=%.3f s\n",
+                elapsed_sec,
+                tokens_per_sec,
                 (unsigned long long)hits,
                 (unsigned long long)misses,
                 miss_rate,
@@ -1250,6 +1298,8 @@ static void cuda_stream_timing_reset(void) {
     for (uint32_t i = 0; i < DS4_CUDA_STREAM_TIMING_MAX_WINDOWS; i++) {
         cuda_stream_timing_reset_state(&g_stream_timing_decode_window[i]);
         g_stream_timing_decode_window_tokens[i].store(0, std::memory_order_relaxed);
+        g_stream_timing_decode_window_start_nsec[i].store(0, std::memory_order_relaxed);
+        g_stream_timing_decode_window_end_nsec[i].store(0, std::memory_order_relaxed);
     }
     cuda_stream_hit_origin_timing_reset();
     cuda_stream_resident_cache_timing_reset();
