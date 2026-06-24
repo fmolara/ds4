@@ -51,6 +51,7 @@ int ds4_gpu_tensor_read_after_selected_event(const ds4_gpu_tensor *tensor,
                                              uint64_t event_value,
                                              const char *label);
 #endif
+void ds4_gpu_note_end_commands(const char *phase, const char *reason);
 int ds4_gpu_end_commands(void);
 int ds4_gpu_synchronize(void);
 

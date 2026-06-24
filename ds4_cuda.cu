@@ -289,6 +289,20 @@ struct cuda_stream_resident_cache_timing {
     std::atomic<uint64_t> last_old_count;
 };
 
+#define CUDA_END_COMMANDS_TIMING_MAX 64
+#define CUDA_END_COMMANDS_TIMING_OVERFLOW (CUDA_END_COMMANDS_TIMING_MAX - 1)
+
+struct cuda_end_commands_timing_entry {
+    const char *phase;
+    const char *reason;
+    std::atomic<uint64_t> calls;
+    std::atomic<uint64_t> nsec;
+    std::atomic<uint64_t> device_calls;
+    std::atomic<uint64_t> device_nsec;
+    std::atomic<uint64_t> stream_calls;
+    std::atomic<uint64_t> stream_nsec;
+};
+
 struct cuda_decode_event_pending_record {
     cudaEvent_t start;
     cudaEvent_t stop;
@@ -320,12 +334,15 @@ static std::atomic<uint64_t> g_stream_timing_decode_window_start_nsec[DS4_CUDA_S
 static std::atomic<uint64_t> g_stream_timing_decode_window_end_nsec[DS4_CUDA_STREAM_TIMING_MAX_WINDOWS];
 static cuda_stream_hit_origin_timing g_stream_hit_origin_timing;
 static cuda_stream_resident_cache_timing g_stream_resident_cache_timing;
+static cuda_end_commands_timing_entry g_end_commands_timing[CUDA_END_COMMANDS_TIMING_MAX];
 static std::atomic<int> g_stream_timing_enabled{-1};
 static std::atomic<int> g_decode_event_timing_enabled{-1};
 static std::atomic<uint64_t> g_stream_timing_decode_token_count{0};
 static std::atomic<uint32_t> g_stream_timing_decode_last_layer{UINT32_MAX};
 static __thread int g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
 static __thread int g_stream_timing_current_decode_window = -1;
+static __thread const char *g_end_commands_next_phase = NULL;
+static __thread const char *g_end_commands_next_reason = NULL;
 static cudaEvent_t g_decode_event_start;
 static cudaEvent_t g_decode_event_stop;
 static int g_decode_event_ready;
@@ -359,6 +376,16 @@ static int cuda_stream_timing_decode_window_for_layer(uint32_t layer);
 static void cuda_decode_event_selected_begin(void);
 static void cuda_decode_event_selected_end(void);
 static const char *cuda_decode_event_bucket_name(int bucket);
+static const char *cuda_stream_timing_phase_name(int phase);
+static void cuda_end_commands_timing_note(const char *phase,
+                                          const char *reason,
+                                          uint64_t nsec,
+                                          int stream_sync);
+static void cuda_end_commands_timing_print(void);
+static void cuda_end_commands_timing_reset(void);
+static int cuda_narrow_decode_layer_sync_enabled(void);
+static int cuda_end_commands_use_stream_sync(const char *phase,
+                                             const char *reason);
 
 struct cuda_stream_timing_phase_scope {
     int previous;
@@ -1507,6 +1534,120 @@ static double cuda_stream_timing_sec(uint64_t nsec) {
     return (double)nsec / 1.0e9;
 }
 
+static const char *cuda_stream_timing_phase_name(int phase) {
+    switch (phase) {
+    case CUDA_STREAM_TIMING_PHASE_PREFILL: return "prefill";
+    case CUDA_STREAM_TIMING_PHASE_DECODE: return "decode";
+    default: return "other";
+    }
+}
+
+static int cuda_narrow_decode_layer_sync_enabled(void) {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v >= 0) return v;
+    const int enabled =
+        getenv("DS4_CUDA_NARROW_DECODE_LAYER_SYNC") != NULL ? 1 : 0;
+    int expected = -1;
+    if (cached.compare_exchange_strong(expected,
+                                       enabled,
+                                       std::memory_order_relaxed)) {
+        return enabled;
+    }
+    return cached.load(std::memory_order_relaxed);
+}
+
+static int cuda_end_commands_use_stream_sync(const char *phase,
+                                             const char *reason) {
+    return cuda_narrow_decode_layer_sync_enabled() &&
+           phase &&
+           reason &&
+           strcmp(phase, "decode") == 0 &&
+           strcmp(reason, "layer_boundary") == 0;
+}
+
+static int cuda_end_commands_timing_index(const char *phase, const char *reason) {
+    if (!phase || !phase[0]) phase = "other";
+    if (!reason || !reason[0]) reason = "unlabeled";
+
+    for (int i = 0; i < CUDA_END_COMMANDS_TIMING_OVERFLOW; i++) {
+        const cuda_end_commands_timing_entry *e = &g_end_commands_timing[i];
+        if (e->phase &&
+            strcmp(e->phase, phase) == 0 &&
+            strcmp(e->reason, reason) == 0) {
+            return i;
+        }
+    }
+
+    for (int i = 0; i < CUDA_END_COMMANDS_TIMING_OVERFLOW; i++) {
+        cuda_end_commands_timing_entry *e = &g_end_commands_timing[i];
+        if (!e->phase) {
+            e->phase = phase;
+            e->reason = reason;
+            return i;
+        }
+    }
+
+    cuda_end_commands_timing_entry *overflow =
+        &g_end_commands_timing[CUDA_END_COMMANDS_TIMING_OVERFLOW];
+    if (!overflow->phase) {
+        overflow->phase = "other";
+        overflow->reason = "overflow";
+    }
+    return CUDA_END_COMMANDS_TIMING_OVERFLOW;
+}
+
+static void cuda_end_commands_timing_note(const char *phase,
+                                          const char *reason,
+                                          uint64_t nsec,
+                                          int stream_sync) {
+    if (!cuda_stream_timing_enabled()) return;
+    const int idx = cuda_end_commands_timing_index(phase, reason);
+    g_end_commands_timing[idx].calls.fetch_add(1, std::memory_order_relaxed);
+    g_end_commands_timing[idx].nsec.fetch_add(nsec, std::memory_order_relaxed);
+    if (stream_sync) {
+        g_end_commands_timing[idx].stream_calls.fetch_add(1, std::memory_order_relaxed);
+        g_end_commands_timing[idx].stream_nsec.fetch_add(nsec, std::memory_order_relaxed);
+    } else {
+        g_end_commands_timing[idx].device_calls.fetch_add(1, std::memory_order_relaxed);
+        g_end_commands_timing[idx].device_nsec.fetch_add(nsec, std::memory_order_relaxed);
+    }
+}
+
+static void cuda_end_commands_timing_print(void) {
+    int printed = 0;
+    for (int i = 0; i < CUDA_END_COMMANDS_TIMING_MAX; i++) {
+        const cuda_end_commands_timing_entry *e = &g_end_commands_timing[i];
+        const uint64_t calls = e->calls.load(std::memory_order_relaxed);
+        const uint64_t device_calls = e->device_calls.load(std::memory_order_relaxed);
+        const uint64_t stream_calls = e->stream_calls.load(std::memory_order_relaxed);
+        if (calls == 0) continue;
+        if (!printed) {
+            fprintf(stderr, "ds4: CUDA end_commands stats:\n");
+            printed = 1;
+        }
+        if (stream_calls != 0) {
+            fprintf(stderr,
+                    "  phase=%s reason=%s calls=%llu sync=%.3f s device_calls=%llu device=%.3f s stream_calls=%llu stream=%.3f s\n",
+                    e->phase ? e->phase : "other",
+                    e->reason ? e->reason : "unlabeled",
+                    (unsigned long long)calls,
+                    cuda_stream_timing_sec(e->nsec.load(std::memory_order_relaxed)),
+                    (unsigned long long)device_calls,
+                    cuda_stream_timing_sec(e->device_nsec.load(std::memory_order_relaxed)),
+                    (unsigned long long)stream_calls,
+                    cuda_stream_timing_sec(e->stream_nsec.load(std::memory_order_relaxed)));
+        } else {
+            fprintf(stderr,
+                    "  phase=%s reason=%s calls=%llu sync=%.3f s\n",
+                    e->phase ? e->phase : "other",
+                    e->reason ? e->reason : "unlabeled",
+                    (unsigned long long)calls,
+                    cuda_stream_timing_sec(e->nsec.load(std::memory_order_relaxed)));
+        }
+    }
+}
+
 static uint64_t cuda_stream_timing_state_sum(const cuda_stream_timing_state *s) {
     uint64_t sum =
            s->selected_cache_load_calls.load(std::memory_order_relaxed) +
@@ -1697,6 +1838,7 @@ static void cuda_stream_timing_print(void) {
         fprintf(stderr,
                 "  decode CUDA event timing: enabled; gpu=default-stream command blocks after selected expert loads; bucket timings are approximate scoped CUDA events, selected_gpu overlaps sel wall time and may miss upload-stream work; diagnostic overhead may perturb timings.\n");
     }
+    cuda_end_commands_timing_print();
     cuda_stream_timing_print_phase("prefill",
                                    &g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_PREFILL]);
     cuda_stream_timing_print_phase("decode",
@@ -1792,6 +1934,21 @@ static void cuda_stream_resident_cache_timing_reset(void) {
     g_stream_resident_cache_timing.last_old_count.store(0, std::memory_order_relaxed);
 }
 
+static void cuda_end_commands_timing_reset(void) {
+    g_end_commands_next_phase = NULL;
+    g_end_commands_next_reason = NULL;
+    for (int i = 0; i < CUDA_END_COMMANDS_TIMING_MAX; i++) {
+        g_end_commands_timing[i].phase = NULL;
+        g_end_commands_timing[i].reason = NULL;
+        g_end_commands_timing[i].calls.store(0, std::memory_order_relaxed);
+        g_end_commands_timing[i].nsec.store(0, std::memory_order_relaxed);
+        g_end_commands_timing[i].device_calls.store(0, std::memory_order_relaxed);
+        g_end_commands_timing[i].device_nsec.store(0, std::memory_order_relaxed);
+        g_end_commands_timing[i].stream_calls.store(0, std::memory_order_relaxed);
+        g_end_commands_timing[i].stream_nsec.store(0, std::memory_order_relaxed);
+    }
+}
+
 static void cuda_stream_timing_reset(void) {
     g_stream_timing_enabled.store(-1, std::memory_order_relaxed);
     g_decode_event_timing_enabled.store(-1, std::memory_order_relaxed);
@@ -1820,6 +1977,7 @@ static void cuda_stream_timing_reset(void) {
     }
     cuda_stream_hit_origin_timing_reset();
     cuda_stream_resident_cache_timing_reset();
+    cuda_end_commands_timing_reset();
 }
 
 static int cuda_model_load_progress_enabled(void) {
@@ -3834,8 +3992,21 @@ extern "C" int ds4_gpu_wait_selected_readback_ready(uint64_t event_value, const 
     (void)label;
     return cuda_ok(cudaDeviceSynchronize(), "selected readback wait");
 }
+extern "C" void ds4_gpu_note_end_commands(const char *phase, const char *reason) {
+    g_end_commands_next_phase = phase;
+    g_end_commands_next_reason = reason;
+}
 extern "C" int ds4_gpu_end_commands(void) {
     cuda_model_load_progress_finish();
+    const char *end_phase = g_end_commands_next_phase;
+    const char *end_reason = g_end_commands_next_reason;
+    g_end_commands_next_phase = NULL;
+    g_end_commands_next_reason = NULL;
+    if (!end_phase) {
+        end_phase = cuda_stream_timing_phase_name(g_stream_timing_current_phase);
+    }
+    if (!end_reason) end_reason = "unlabeled";
+
     cudaError_t event_err = cudaSuccess;
     const int event_active = g_decode_event_active;
     const int event_record_ok = g_decode_event_record_ok;
@@ -3847,7 +4018,17 @@ extern "C" int ds4_gpu_end_commands(void) {
         }
     }
 
-    cudaError_t sync_err = cudaDeviceSynchronize();
+    const int stream_sync = cuda_end_commands_use_stream_sync(end_phase, end_reason);
+    const double sync_t0 = cuda_stream_timing_enabled() ? cuda_wall_sec() : 0.0;
+    cudaError_t sync_err = stream_sync ?
+        cudaStreamSynchronize(0) :
+        cudaDeviceSynchronize();
+    if (cuda_stream_timing_enabled()) {
+        cuda_end_commands_timing_note(end_phase,
+                                      end_reason,
+                                      cuda_stream_timing_nsec_since(sync_t0),
+                                      stream_sync);
+    }
     if (sync_err == cudaSuccess &&
         event_active &&
         event_record_ok &&
