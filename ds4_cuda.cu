@@ -329,6 +329,7 @@ static void cuda_stream_hotset_note_slots(uint32_t layer,
                                           uint32_t compact_count,
                                           uint32_t slot_count,
                                           int window);
+static void cuda_stream_hotset_export(void);
 static void cuda_stream_hotset_print(void);
 static void cuda_stream_hotset_reset(void);
 
@@ -1203,8 +1204,71 @@ static void cuda_stream_hotset_note_slots(uint32_t layer,
     }
 }
 
+static std::vector<const cuda_stream_hotset_pair_stats *>
+cuda_stream_hotset_sorted_pairs(void) {
+    std::vector<const cuda_stream_hotset_pair_stats *> pairs;
+    pairs.reserve(g_stream_hotset.pairs.size());
+    for (const auto &kv : g_stream_hotset.pairs) {
+        if (kv.second.selected_slots != 0) pairs.push_back(&kv.second);
+    }
+    std::sort(pairs.begin(),
+              pairs.end(),
+              [](const cuda_stream_hotset_pair_stats *a,
+                 const cuda_stream_hotset_pair_stats *b) {
+                  if (a->selected_slots != b->selected_slots) {
+                      return a->selected_slots > b->selected_slots;
+                  }
+                  if (a->layer != b->layer) return a->layer < b->layer;
+                  return a->expert < b->expert;
+              });
+    return pairs;
+}
+
+static void cuda_stream_hotset_export(void) {
+    const char *path = getenv("DS4_CUDA_HOTSET_EXPORT");
+    if (!path || !path[0]) return;
+
+    FILE *fp = fopen(path, "w");
+    if (!fp) {
+        fprintf(stderr,
+                "ds4: CUDA hotset export failed opening %s: %s\n",
+                path,
+                strerror(errno));
+        return;
+    }
+
+    std::vector<const cuda_stream_hotset_pair_stats *> pairs =
+        cuda_stream_hotset_sorted_pairs();
+    fprintf(fp, "layer,expert,slots,hits,misses,first_use,reload,evictions\n");
+    for (const cuda_stream_hotset_pair_stats *p : pairs) {
+        fprintf(fp,
+                "%u,%u,%llu,%llu,%llu,%llu,%llu,%llu\n",
+                p->layer,
+                p->expert,
+                (unsigned long long)p->selected_slots,
+                (unsigned long long)p->hits,
+                (unsigned long long)p->misses,
+                (unsigned long long)p->first_use_misses,
+                (unsigned long long)p->reload_misses,
+                (unsigned long long)p->evictions);
+    }
+
+    if (fclose(fp) != 0) {
+        fprintf(stderr,
+                "ds4: CUDA hotset export failed closing %s: %s\n",
+                path,
+                strerror(errno));
+        return;
+    }
+    fprintf(stderr,
+            "ds4: CUDA hotset exported %zu rows to %s\n",
+            pairs.size(),
+            path);
+}
+
 static void cuda_stream_hotset_print(void) {
     fprintf(stderr, "ds4: CUDA hotset diagnostics:\n");
+    cuda_stream_hotset_export();
     if (g_stream_hotset.selected_slots == 0 && g_stream_hotset.pairs.empty()) {
         fprintf(stderr, "  no decode selected experts recorded\n");
         return;
@@ -1246,21 +1310,8 @@ static void cuda_stream_hotset_print(void) {
         }
     }
 
-    std::vector<const cuda_stream_hotset_pair_stats *> pairs;
-    pairs.reserve(g_stream_hotset.pairs.size());
-    for (const auto &kv : g_stream_hotset.pairs) {
-        if (kv.second.selected_slots != 0) pairs.push_back(&kv.second);
-    }
-    std::sort(pairs.begin(),
-              pairs.end(),
-              [](const cuda_stream_hotset_pair_stats *a,
-                 const cuda_stream_hotset_pair_stats *b) {
-                  if (a->selected_slots != b->selected_slots) {
-                      return a->selected_slots > b->selected_slots;
-                  }
-                  if (a->layer != b->layer) return a->layer < b->layer;
-                  return a->expert < b->expert;
-              });
+    std::vector<const cuda_stream_hotset_pair_stats *> pairs =
+        cuda_stream_hotset_sorted_pairs();
     if (!pairs.empty()) {
         std::vector<uint64_t> aggregate_counts;
         aggregate_counts.reserve(pairs.size());
