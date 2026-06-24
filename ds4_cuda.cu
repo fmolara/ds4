@@ -1163,6 +1163,31 @@ static void cuda_stream_hotset_print(void) {
                   return a->expert < b->expert;
               });
     if (!pairs.empty()) {
+        const size_t coverage_points[] = {10u, 50u, 100u, 500u};
+        uint64_t covered = 0;
+        size_t next_point = 0;
+        fprintf(stderr, "  coverage by selected layer/expert frequency:\n");
+        for (size_t i = 0; i < pairs.size() && next_point < 4; i++) {
+            covered += pairs[i]->selected_slots;
+            while (next_point < 4 && i + 1u == coverage_points[next_point]) {
+                const double pct = g_stream_hotset.selected_slots == 0 ? 0.0 :
+                    (double)covered * 100.0 / (double)g_stream_hotset.selected_slots;
+                fprintf(stderr,
+                        "    top%zu: slots=%llu coverage=%.2f%%\n",
+                        coverage_points[next_point],
+                        (unsigned long long)covered,
+                        pct);
+                next_point++;
+            }
+        }
+        while (next_point < 4) {
+            fprintf(stderr,
+                    "    top%zu: n/a (only %zu unique layer/expert pairs)\n",
+                    coverage_points[next_point],
+                    pairs.size());
+            next_point++;
+        }
+
         const size_t topn = pairs.size() < 10 ? pairs.size() : 10;
         fprintf(stderr, "  top selected layer/expert pairs:\n");
         for (size_t i = 0; i < topn; i++) {
