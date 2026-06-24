@@ -25735,6 +25735,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         }
         ds4_gpu_set_streaming_expert_cache_budget(e->ssd_streaming_cache_experts);
         if (e->ssd_streaming) {
+            ds4_gpu_set_streaming_expert_cache_shape(DS4_N_LAYER, DS4_N_EXPERT);
             /*
              * Pin the expert cache's slab size class to the model's uniform
              * per-expert bytes, and count mixed-precision (boosted) layers:

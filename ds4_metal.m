@@ -2967,6 +2967,11 @@ void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
     g_stream_expert_cache_expert_bytes = bytes;
 }
 
+void ds4_gpu_set_streaming_expert_cache_shape(uint32_t n_layer, uint32_t n_expert) {
+    (void)n_layer;
+    (void)n_expert;
+}
+
 uint64_t ds4_gpu_recommended_working_set_size(void) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!g_device) return 0;

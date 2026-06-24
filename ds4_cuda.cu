@@ -18,6 +18,7 @@
 #include <atomic>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "ds4_gpu.h"
@@ -298,6 +299,17 @@ struct cuda_stream_hotset_window_state {
     std::unordered_map<uint64_t, uint64_t> pair_slots;
 };
 
+struct cuda_stream_hotset_import_row {
+    uint32_t layer;
+    uint32_t expert;
+    uint64_t slots;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t first_use;
+    uint64_t reload;
+    uint64_t evictions;
+};
+
 static cuda_stream_timing_state g_stream_timing;
 static cuda_stream_timing_state g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_COUNT];
 static cuda_end_commands_timing_entry g_end_commands_timing[CUDA_END_COMMANDS_TIMING_MAX];
@@ -305,6 +317,10 @@ static cuda_stream_hotset_state g_stream_hotset;
 static std::vector<cuda_stream_hotset_window_state> g_stream_hotset_windows;
 static uint64_t g_stream_hotset_decode_token_index;
 static uint32_t g_stream_hotset_last_layer = UINT32_MAX;
+static uint32_t g_stream_hotset_import_n_layer;
+static uint32_t g_stream_hotset_import_n_expert;
+static uint64_t g_stream_hotset_import_expert_bytes;
+static int g_stream_hotset_import_reported;
 static std::atomic<int> g_stream_timing_enabled{-1};
 static __thread int g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
 static __thread const char *g_end_commands_next_phase = NULL;
@@ -330,6 +346,9 @@ static void cuda_stream_hotset_note_slots(uint32_t layer,
                                           uint32_t slot_count,
                                           int window);
 static void cuda_stream_hotset_export(void);
+static void cuda_stream_hotset_import_maybe_report(void);
+static void cuda_stream_hotset_compare(void);
+static void cuda_stream_hotset_simulate_preload(void);
 static void cuda_stream_hotset_print(void);
 static void cuda_stream_hotset_reset(void);
 
@@ -1266,10 +1285,395 @@ static void cuda_stream_hotset_export(void) {
             path);
 }
 
+static int cuda_stream_hotset_parse_u64_field(char **cursor,
+                                              uint64_t *value,
+                                              int last) {
+    char *p = *cursor;
+    if (!p || !*p) return 0;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(p, &end, 10);
+    if (end == p || errno == ERANGE) return 0;
+    if (last) {
+        while (*end == '\r' || *end == '\n') end++;
+        if (*end != '\0') return 0;
+        *cursor = end;
+    } else {
+        if (*end != ',') return 0;
+        *cursor = end + 1;
+    }
+    *value = (uint64_t)v;
+    return 1;
+}
+
+static int cuda_stream_hotset_parse_import_row(char *line,
+                                               cuda_stream_hotset_import_row *row) {
+    uint64_t values[8] = {0};
+    char *p = line;
+    for (int i = 0; i < 8; i++) {
+        if (!cuda_stream_hotset_parse_u64_field(&p, &values[i], i == 7)) {
+            return 0;
+        }
+    }
+    if (values[0] > UINT32_MAX || values[1] > UINT32_MAX) return 0;
+    row->layer = (uint32_t)values[0];
+    row->expert = (uint32_t)values[1];
+    row->slots = values[2];
+    row->hits = values[3];
+    row->misses = values[4];
+    row->first_use = values[5];
+    row->reload = values[6];
+    row->evictions = values[7];
+    return 1;
+}
+
+static uint64_t cuda_stream_hotset_import_limit(void) {
+    const char *env = getenv("DS4_CUDA_HOTSET_IMPORT_LIMIT");
+    if (!env || !env[0]) return UINT64_MAX;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(env, &end, 10);
+    if (end == env || errno == ERANGE || (end && *end != '\0')) {
+        fprintf(stderr,
+                "ds4: CUDA hotset import ignoring invalid DS4_CUDA_HOTSET_IMPORT_LIMIT=%s\n",
+                env);
+        return UINT64_MAX;
+    }
+    return (uint64_t)v;
+}
+
+static const char *cuda_stream_hotset_csv_header(void) {
+    return "layer,expert,slots,hits,misses,first_use,reload,evictions";
+}
+
+static void cuda_stream_hotset_profile_warning(const char *label,
+                                               const char *path,
+                                               uint64_t line_no,
+                                               const char *why,
+                                               uint64_t *warnings) {
+    if (*warnings < 8) {
+        fprintf(stderr,
+                "ds4: CUDA hotset %s skipped %s row at %s:%llu\n",
+                label,
+                why,
+                path,
+                (unsigned long long)line_no);
+    } else if (*warnings == 8) {
+        fprintf(stderr,
+                "ds4: CUDA hotset %s further row warnings suppressed\n",
+                label);
+    }
+    (*warnings)++;
+}
+
+static int cuda_stream_hotset_load_profile(
+        const char *path,
+        const char *label,
+        std::vector<cuda_stream_hotset_import_row> *valid_rows,
+        uint64_t *malformed,
+        uint64_t *range_skipped) {
+    valid_rows->clear();
+    *malformed = 0;
+    *range_skipped = 0;
+
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        fprintf(stderr,
+                "ds4: CUDA hotset %s failed opening %s: %s\n",
+                label,
+                path,
+                strerror(errno));
+        return 0;
+    }
+
+    uint64_t line_no = 0;
+    uint64_t warning_count = 0;
+    char line[1024];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        line_no++;
+        if (line[0] == '\n' || line[0] == '\r' || line[0] == '\0') continue;
+        const char *csv_header = cuda_stream_hotset_csv_header();
+        if (line_no == 1 &&
+            strncmp(line, csv_header, strlen(csv_header)) == 0) {
+            continue;
+        }
+
+        cuda_stream_hotset_import_row row = {};
+        if (!cuda_stream_hotset_parse_import_row(line, &row)) {
+            (*malformed)++;
+            cuda_stream_hotset_profile_warning(label,
+                                               path,
+                                               line_no,
+                                               "malformed",
+                                               &warning_count);
+            continue;
+        }
+        if (g_stream_hotset_import_n_layer != 0 &&
+            g_stream_hotset_import_n_expert != 0 &&
+            (row.layer >= g_stream_hotset_import_n_layer ||
+             row.expert >= g_stream_hotset_import_n_expert)) {
+            (*range_skipped)++;
+            cuda_stream_hotset_profile_warning(label,
+                                               path,
+                                               line_no,
+                                               "out-of-range",
+                                               &warning_count);
+            continue;
+        }
+        valid_rows->push_back(row);
+    }
+    if (ferror(fp)) {
+        fprintf(stderr,
+                "ds4: CUDA hotset %s read error from %s\n",
+                label,
+                path);
+    }
+    fclose(fp);
+    return 1;
+}
+
+static void cuda_stream_hotset_import_maybe_report(void) {
+    if (g_stream_hotset_import_reported) return;
+
+    const char *path = getenv("DS4_CUDA_HOTSET_IMPORT");
+    if (!path || !path[0]) return;
+    if (g_stream_hotset_import_n_layer == 0 ||
+        g_stream_hotset_import_n_expert == 0 ||
+        g_stream_hotset_import_expert_bytes == 0) {
+        return;
+    }
+    g_stream_hotset_import_reported = 1;
+
+    std::vector<cuda_stream_hotset_import_row> valid_rows;
+    uint64_t malformed = 0;
+    uint64_t range_skipped = 0;
+    if (!cuda_stream_hotset_load_profile(path,
+                                         "import dry-run",
+                                         &valid_rows,
+                                         &malformed,
+                                         &range_skipped)) {
+        return;
+    }
+
+    const uint64_t limit = cuda_stream_hotset_import_limit();
+    size_t kept = valid_rows.size();
+    if (limit != UINT64_MAX && kept > limit) kept = (size_t)limit;
+    const size_t limit_dropped = valid_rows.size() - kept;
+    const uint64_t skipped = malformed + range_skipped;
+    uint64_t estimated_bytes = UINT64_MAX;
+    if (kept <= UINT64_MAX / g_stream_hotset_import_expert_bytes) {
+        estimated_bytes = (uint64_t)kept * g_stream_hotset_import_expert_bytes;
+    }
+
+    fprintf(stderr, "ds4: CUDA hotset import dry-run:\n");
+    fprintf(stderr,
+            "  path=%s imported_rows=%zu rows_after_limit=%zu limit_dropped=%zu skipped=%llu malformed=%llu out_of_range=%llu\n",
+            path,
+            valid_rows.size(),
+            kept,
+            limit_dropped,
+            (unsigned long long)skipped,
+            (unsigned long long)malformed,
+            (unsigned long long)range_skipped);
+    fprintf(stderr,
+            "  validation: n_layer=%u n_expert=%u expert_bytes=%.2f MiB estimated_total=%.2f GiB\n",
+            g_stream_hotset_import_n_layer,
+            g_stream_hotset_import_n_expert,
+            (double)g_stream_hotset_import_expert_bytes / 1048576.0,
+            estimated_bytes == UINT64_MAX ? 0.0 :
+                (double)estimated_bytes / 1073741824.0);
+
+    std::unordered_map<uint32_t, uint64_t> layer_rows;
+    std::unordered_map<uint32_t, uint64_t> layer_slots;
+    for (size_t i = 0; i < kept; i++) {
+        const cuda_stream_hotset_import_row &row = valid_rows[i];
+        layer_rows[row.layer]++;
+        layer_slots[row.layer] += row.slots;
+    }
+    std::vector<uint32_t> layers;
+    layers.reserve(layer_rows.size());
+    for (const auto &kv : layer_rows) layers.push_back(kv.first);
+    std::sort(layers.begin(), layers.end());
+    fprintf(stderr, "  per-layer imported counts:\n");
+    for (uint32_t layer : layers) {
+        fprintf(stderr,
+                "    layer=%u rows=%llu slots=%llu\n",
+                layer,
+                (unsigned long long)layer_rows[layer],
+                (unsigned long long)layer_slots[layer]);
+    }
+
+    const size_t topn = kept < 10 ? kept : 10;
+    fprintf(stderr, "  top imported layer/expert pairs:\n");
+    for (size_t i = 0; i < topn; i++) {
+        const cuda_stream_hotset_import_row &row = valid_rows[i];
+        fprintf(stderr,
+                "    layer=%u expert=%u slots=%llu hits=%llu misses=%llu first=%llu reload=%llu evictions=%llu\n",
+                row.layer,
+                row.expert,
+                (unsigned long long)row.slots,
+                (unsigned long long)row.hits,
+                (unsigned long long)row.misses,
+                (unsigned long long)row.first_use,
+                (unsigned long long)row.reload,
+                (unsigned long long)row.evictions);
+    }
+}
+
+static void cuda_stream_hotset_compare(void) {
+    const char *path = getenv("DS4_CUDA_HOTSET_COMPARE");
+    if (!path || !path[0]) return;
+
+    std::vector<cuda_stream_hotset_import_row> profile_rows;
+    uint64_t malformed = 0;
+    uint64_t range_skipped = 0;
+    if (!cuda_stream_hotset_load_profile(path,
+                                         "profile compare",
+                                         &profile_rows,
+                                         &malformed,
+                                         &range_skipped)) {
+        return;
+    }
+
+    std::unordered_set<uint64_t> profile_keys;
+    profile_keys.reserve(profile_rows.size());
+    for (const cuda_stream_hotset_import_row &row : profile_rows) {
+        profile_keys.insert(cuda_stream_hotset_key(row.layer, row.expert));
+    }
+
+    uint64_t decode_selections = 0;
+    uint64_t covered_selections = 0;
+    uint64_t uncovered_selections = 0;
+    for (const auto &kv : g_stream_hotset.pairs) {
+        const uint64_t selected = kv.second.selected_slots;
+        if (selected == 0) continue;
+        decode_selections += selected;
+        if (profile_keys.find(kv.first) != profile_keys.end()) {
+            covered_selections += selected;
+        } else {
+            uncovered_selections += selected;
+        }
+    }
+
+    const double coverage = decode_selections == 0 ? 0.0 :
+        (double)covered_selections * 100.0 / (double)decode_selections;
+    fprintf(stderr, "ds4: CUDA hotset profile compare:\n");
+    fprintf(stderr,
+            "  path=%s top_profile_size=%zu unique_profile_pairs=%zu skipped=%llu malformed=%llu out_of_range=%llu\n",
+            path,
+            profile_rows.size(),
+            profile_keys.size(),
+            (unsigned long long)(malformed + range_skipped),
+            (unsigned long long)malformed,
+            (unsigned long long)range_skipped);
+    fprintf(stderr,
+            "  decode_selections=%llu covered=%llu uncovered=%llu coverage=%.2f%%\n",
+            (unsigned long long)decode_selections,
+            (unsigned long long)covered_selections,
+            (unsigned long long)uncovered_selections,
+            coverage);
+}
+
+static void cuda_stream_hotset_simulate_preload(void) {
+    const char *path = getenv("DS4_CUDA_HOTSET_SIMULATE_PRELOAD");
+    if (!path || !path[0]) return;
+
+    std::vector<cuda_stream_hotset_import_row> profile_rows;
+    uint64_t malformed = 0;
+    uint64_t range_skipped = 0;
+    if (!cuda_stream_hotset_load_profile(path,
+                                         "preload simulation",
+                                         &profile_rows,
+                                         &malformed,
+                                         &range_skipped)) {
+        return;
+    }
+
+    std::unordered_set<uint64_t> profile_keys;
+    profile_keys.reserve(profile_rows.size());
+    for (const cuda_stream_hotset_import_row &row : profile_rows) {
+        profile_keys.insert(cuda_stream_hotset_key(row.layer, row.expert));
+    }
+
+    uint64_t decode_selections = 0;
+    uint64_t covered_selections = 0;
+    uint64_t uncovered_selections = 0;
+    uint64_t total_misses = 0;
+    uint64_t total_first_use_misses = 0;
+    uint64_t avoided_first_use_misses = 0;
+
+    for (const auto &kv : g_stream_hotset.pairs) {
+        const cuda_stream_hotset_pair_stats &p = kv.second;
+        if (p.selected_slots == 0 && p.misses == 0) continue;
+
+        decode_selections += p.selected_slots;
+        total_misses += p.misses;
+        total_first_use_misses += p.first_use_misses;
+
+        if (profile_keys.find(kv.first) != profile_keys.end()) {
+            covered_selections += p.selected_slots;
+            avoided_first_use_misses += p.first_use_misses;
+        } else {
+            uncovered_selections += p.selected_slots;
+        }
+    }
+
+    const uint64_t remaining_misses =
+        total_misses >= avoided_first_use_misses ?
+        total_misses - avoided_first_use_misses : 0;
+    const double coverage = decode_selections == 0 ? 0.0 :
+        (double)covered_selections * 100.0 / (double)decode_selections;
+    const double miss_reduction = total_misses == 0 ? 0.0 :
+        (double)avoided_first_use_misses * 100.0 / (double)total_misses;
+
+    uint64_t avoided_bytes = UINT64_MAX;
+    if (g_stream_hotset_import_expert_bytes != 0 &&
+        avoided_first_use_misses <=
+            UINT64_MAX / g_stream_hotset_import_expert_bytes) {
+        avoided_bytes =
+            avoided_first_use_misses * g_stream_hotset_import_expert_bytes;
+    }
+
+    fprintf(stderr, "ds4: CUDA hotset preload simulation:\n");
+    fprintf(stderr,
+            "  path=%s profile_size=%zu unique_profile_pairs=%zu skipped=%llu malformed=%llu out_of_range=%llu\n",
+            path,
+            profile_rows.size(),
+            profile_keys.size(),
+            (unsigned long long)(malformed + range_skipped),
+            (unsigned long long)malformed,
+            (unsigned long long)range_skipped);
+    fprintf(stderr,
+            "  decode_selections=%llu covered=%llu uncovered=%llu coverage=%.2f%%\n",
+            (unsigned long long)decode_selections,
+            (unsigned long long)covered_selections,
+            (unsigned long long)uncovered_selections,
+            coverage);
+    fprintf(stderr,
+            "  misses: total=%llu first_use=%llu avoided_first_use=%llu remaining=%llu estimated_reduction=%.2f%%\n",
+            (unsigned long long)total_misses,
+            (unsigned long long)total_first_use_misses,
+            (unsigned long long)avoided_first_use_misses,
+            (unsigned long long)remaining_misses,
+            miss_reduction);
+    if (avoided_bytes == UINT64_MAX) {
+        fprintf(stderr,
+                "  estimated staged-read bytes avoided: unavailable (expert_bytes=%.2f MiB)\n",
+                (double)g_stream_hotset_import_expert_bytes / 1048576.0);
+    } else {
+        fprintf(stderr,
+                "  estimated staged-read bytes avoided: %.2f GiB (%.2f MiB/expert)\n",
+                (double)avoided_bytes / 1073741824.0,
+                (double)g_stream_hotset_import_expert_bytes / 1048576.0);
+    }
+}
+
 static void cuda_stream_hotset_print(void) {
     fprintf(stderr, "ds4: CUDA hotset diagnostics:\n");
     cuda_stream_hotset_export();
     if (g_stream_hotset.selected_slots == 0 && g_stream_hotset.pairs.empty()) {
+        cuda_stream_hotset_compare();
+        cuda_stream_hotset_simulate_preload();
         fprintf(stderr, "  no decode selected experts recorded\n");
         return;
     }
@@ -1281,6 +1685,8 @@ static void cuda_stream_hotset_print(void) {
             (unsigned long long)g_stream_hotset.first_use_misses,
             (unsigned long long)g_stream_hotset.reload_misses,
             (unsigned long long)g_stream_hotset.evictions);
+    cuda_stream_hotset_compare();
+    cuda_stream_hotset_simulate_preload();
 
     std::vector<uint32_t> layers;
     layers.reserve(g_stream_hotset.layers.size());
@@ -2294,6 +2700,13 @@ static void cuda_stream_expert_cache_note_size(
     g_stream_expert_runtime_down_bytes = down_expert_bytes;
     g_stream_expert_runtime_cap = 0;
     g_stream_expert_memory_cap_notice = 0;
+    const uint64_t expert_bytes =
+        cuda_stream_expert_cache_expert_bytes(gate_expert_bytes,
+                                              down_expert_bytes);
+    if (expert_bytes != 0 && g_stream_hotset_import_expert_bytes == 0) {
+        g_stream_hotset_import_expert_bytes = expert_bytes;
+    }
+    cuda_stream_hotset_import_maybe_report();
 }
 
 static uint32_t cuda_stream_expert_cache_shrunken_cap(uint32_t cap) {
@@ -3524,7 +3937,15 @@ extern "C" void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
 }
 
 extern "C" void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
-    (void)bytes;
+    g_stream_hotset_import_expert_bytes = bytes;
+    cuda_stream_hotset_import_maybe_report();
+}
+
+extern "C" void ds4_gpu_set_streaming_expert_cache_shape(uint32_t n_layer,
+                                                         uint32_t n_expert) {
+    g_stream_hotset_import_n_layer = n_layer;
+    g_stream_hotset_import_n_expert = n_expert;
+    cuda_stream_hotset_import_maybe_report();
 }
 
 extern "C" uint64_t ds4_gpu_recommended_working_set_size(void) {
