@@ -10292,6 +10292,11 @@ static void print_vec_stats(const char *name, const float *x, uint64_t n) {
  * than a semantic approximation: all Metal attention consumers already run the
  * compressed K/V rows through F16 FlashAttention/indexed-attention paths.
  */
+static int ds4_gpu_end_commands_for(const char *phase, const char *reason) {
+    ds4_gpu_note_end_commands(phase, reason);
+    return ds4_gpu_end_commands();
+}
+
 #if defined(__APPLE__)
 #define DS4_GPU_ATTN_COMP_CACHE_F16 1
 #else
@@ -14283,7 +14288,7 @@ static bool metal_graph_decode_cuda_selected_load(
         getenv("DS4_CUDA_STREAMING_EXPERT_CACHE_PROFILE") != NULL;
     const double t0 = profile ? now_sec() : 0.0;
 
-    if (ds4_gpu_end_commands() == 0) return false;
+    if (ds4_gpu_end_commands_for("decode", "selected_readback") == 0) return false;
     const double t_sync = profile ? now_sec() : 0.0;
 
     int32_t selected_ids[DS4_MAX_EXPERT_USED] = {0};
@@ -19352,7 +19357,7 @@ static bool metal_graph_eval_token_raw_swa_streaming(
             ok = metal_graph_encode_output_head(g, model, weights, weights->output->dim[1]);
         }
         const double t_encoded = (profile || throttle) ? now_sec() : 0.0;
-        if (ok) ok = ds4_gpu_end_commands() != 0;
+        if (ok) ok = ds4_gpu_end_commands_for("decode", "static_batch") != 0;
         const double t_done = (profile || throttle) ? now_sec() : 0.0;
         if (ok && logits) {
             ok = ds4_gpu_tensor_read(g->logits, 0, logits, (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
@@ -19378,7 +19383,7 @@ static bool metal_graph_eval_token_raw_swa_streaming(
         }
         return ok;
     }
-    if (ok) ok = ds4_gpu_end_commands() != 0;
+    if (ok) ok = ds4_gpu_end_commands_for("decode", "token_embed") != 0;
 
     double encode_s = 0.0;
     double execute_s = 0.0;
@@ -19414,7 +19419,7 @@ static bool metal_graph_eval_token_raw_swa_streaming(
             g->after_ffn_hc = tmp;
         }
         const double tl_encoded = profile ? now_sec() : 0.0;
-        if (ok) ok = ds4_gpu_end_commands() != 0;
+        if (ok) ok = ds4_gpu_end_commands_for("decode", "layer_boundary") != 0;
         const double tl_done = profile ? now_sec() : 0.0;
         if (profile) {
             encode_s += tl_encoded - tl0;
@@ -19427,7 +19432,7 @@ static bool metal_graph_eval_token_raw_swa_streaming(
     if (ok && logits) ok = ds4_gpu_begin_commands() != 0;
     if (ok && logits) ok = metal_graph_encode_output_head(g, model, weights, weights->output->dim[1]);
     const double t_head_encoded = profile ? now_sec() : 0.0;
-    if (ok && logits) ok = ds4_gpu_end_commands() != 0;
+    if (ok && logits) ok = ds4_gpu_end_commands_for("decode", "output_head") != 0;
     const double t_done = (profile || throttle) ? now_sec() : 0.0;
     if (ok && logits) {
         ok = ds4_gpu_tensor_read(g->logits, 0, logits, (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
@@ -20409,7 +20414,7 @@ static bool metal_graph_prefill_layer_major(
         }
 
         const double t_encoded = profile ? now_sec() : 0.0;
-        if (ok) ok = ds4_gpu_end_commands() != 0;
+        if (ok) ok = ds4_gpu_end_commands_for("prefill", "whole_prefill") != 0;
         const double t_done = profile ? now_sec() : 0.0;
         g->cur_hc = saved_cur;
         if (last_hc) ds4_gpu_tensor_free(last_hc);
@@ -20644,7 +20649,7 @@ static bool metal_graph_prefill_layer_major(
                 fprintf(stderr, "ds4: gpu layer-major prefill layer %u attention encode failed\n", il);
             }
             const double t_attn_encoded = now_sec();
-            if (ok) ok = ds4_gpu_end_commands() != 0;
+            if (ok) ok = ds4_gpu_end_commands_for("prefill", "layer_attention") != 0;
             const double t_attn_done = now_sec();
 
             const double t_ffn0 = now_sec();
@@ -20667,7 +20672,7 @@ static bool metal_graph_prefill_layer_major(
                                                                           il,
                                                                           n_tokens);
             const double t_ffn_encoded = now_sec();
-            if (ok) ok = ds4_gpu_end_commands() != 0;
+            if (ok) ok = ds4_gpu_end_commands_for("prefill", "layer_ffn") != 0;
             const double t_ffn_done = now_sec();
 #ifdef DS4_ROCM_BUILD
             if (ok) {
@@ -20713,7 +20718,7 @@ static bool metal_graph_prefill_layer_major(
                                                                           il,
                                                                           n_tokens);
             const double t_encoded = (profile || throttle) ? now_sec() : 0.0;
-            if (ok) ok = ds4_gpu_end_commands() != 0;
+            if (ok) ok = ds4_gpu_end_commands_for("prefill", "layer_boundary") != 0;
             const double t_done = (profile || throttle) ? now_sec() : 0.0;
 #ifdef DS4_ROCM_BUILD
             if (ok) {
@@ -20858,7 +20863,7 @@ static bool metal_graph_prefill_layer_major(
     }
     if (ok && logits) ok = metal_graph_encode_output_head(g, model, weights, weights->output->dim[1]);
     const double t_head_encoded = profile ? now_sec() : 0.0;
-    if (ok && logits) ok = ds4_gpu_end_commands() != 0;
+    if (ok && logits) ok = ds4_gpu_end_commands_for("prefill", "output_head") != 0;
     const double t_head_done = profile ? now_sec() : 0.0;
     g->cur_hc = saved_cur;
     if (last_hc) ds4_gpu_tensor_free(last_hc);

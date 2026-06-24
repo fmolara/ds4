@@ -6543,6 +6543,11 @@ int ds4_gpu_wait_selected_readback_ready(uint64_t event_value, const char *label
     return 0;
 }
 
+void ds4_gpu_note_end_commands(const char *phase, const char *reason) {
+    (void)phase;
+    (void)reason;
+}
+
 static int ds4_gpu_signal_batch_and_wait_event(const char *label) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!g_batch_cb) return 0;
