@@ -283,13 +283,28 @@ enum {
     CUDA_STREAM_TIMING_PHASE_OTHER = 0,
     CUDA_STREAM_TIMING_PHASE_PREFILL = 1,
     CUDA_STREAM_TIMING_PHASE_DECODE = 2,
-    CUDA_STREAM_TIMING_PHASE_COUNT = 3
+    CUDA_STREAM_TIMING_PHASE_COUNT = 3,
+    CUDA_STREAM_HOTSET_WINDOW_TOKENS = 32
+};
+
+struct cuda_stream_hotset_window_state {
+    uint64_t first_token;
+    uint64_t last_token;
+    uint64_t selected_slots;
+    uint64_t unique_pairs;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+    std::unordered_map<uint64_t, uint64_t> pair_slots;
 };
 
 static cuda_stream_timing_state g_stream_timing;
 static cuda_stream_timing_state g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_COUNT];
 static cuda_end_commands_timing_entry g_end_commands_timing[CUDA_END_COMMANDS_TIMING_MAX];
 static cuda_stream_hotset_state g_stream_hotset;
+static std::vector<cuda_stream_hotset_window_state> g_stream_hotset_windows;
+static uint64_t g_stream_hotset_decode_token_index;
+static uint32_t g_stream_hotset_last_layer = UINT32_MAX;
 static std::atomic<int> g_stream_timing_enabled{-1};
 static __thread int g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
 static __thread const char *g_end_commands_next_phase = NULL;
@@ -306,12 +321,14 @@ static void cuda_stream_hotset_note_compact_result(uint32_t layer,
                                                    uint32_t expert,
                                                    int hit,
                                                    int miss,
-                                                   int eviction);
+                                                   int eviction,
+                                                   int window);
 static void cuda_stream_hotset_note_slots(uint32_t layer,
                                           const int32_t *compact_ids,
                                           const int32_t *slot_ids,
                                           uint32_t compact_count,
-                                          uint32_t slot_count);
+                                          uint32_t slot_count,
+                                          int window);
 static void cuda_stream_hotset_print(void);
 static void cuda_stream_hotset_reset(void);
 
@@ -1023,6 +1040,28 @@ static int cuda_stream_hotset_active(void) {
            g_stream_timing_current_phase == CUDA_STREAM_TIMING_PHASE_DECODE;
 }
 
+static int cuda_stream_hotset_window_for_layer(uint32_t layer) {
+    if (!cuda_stream_hotset_active()) return -1;
+    if (g_stream_hotset_last_layer != UINT32_MAX &&
+        layer <= g_stream_hotset_last_layer) {
+        g_stream_hotset_decode_token_index++;
+    }
+    g_stream_hotset_last_layer = layer;
+
+    const uint64_t token_index = g_stream_hotset_decode_token_index;
+    const uint64_t window64 = token_index / CUDA_STREAM_HOTSET_WINDOW_TOKENS;
+    if (window64 > (uint64_t)INT_MAX) return -1;
+    if (window64 >= g_stream_hotset_windows.size()) {
+        g_stream_hotset_windows.resize((size_t)window64 + 1u);
+    }
+    cuda_stream_hotset_window_state &window =
+        g_stream_hotset_windows[(size_t)window64];
+    const uint64_t token_number = token_index + 1u;
+    if (window.first_token == 0) window.first_token = token_number;
+    window.last_token = token_number;
+    return (int)window64;
+}
+
 static cuda_stream_hotset_pair_stats *cuda_stream_hotset_pair(
         uint32_t layer,
         uint32_t expert,
@@ -1049,25 +1088,74 @@ static cuda_stream_hotset_pair_stats *cuda_stream_hotset_pair(
     return &inserted.first->second;
 }
 
+static void cuda_stream_hotset_print_coverage_values(
+        const std::vector<uint64_t> &counts,
+        uint64_t total_slots,
+        const char *indent) {
+    const size_t coverage_points[] = {10u, 50u, 100u, 500u, 1000u, 2000u, 4000u};
+    const size_t n_points = sizeof(coverage_points) / sizeof(coverage_points[0]);
+    uint64_t covered = 0;
+    size_t next_point = 0;
+
+    for (size_t i = 0; i < counts.size() && next_point < n_points; i++) {
+        covered += counts[i];
+        while (next_point < n_points && i + 1u == coverage_points[next_point]) {
+            const double pct = total_slots == 0 ? 0.0 :
+                (double)covered * 100.0 / (double)total_slots;
+            fprintf(stderr,
+                    "%stop%zu: slots=%llu coverage=%.2f%%\n",
+                    indent,
+                    coverage_points[next_point],
+                    (unsigned long long)covered,
+                    pct);
+            next_point++;
+        }
+    }
+
+    while (next_point < n_points) {
+        const double pct = total_slots == 0 ? 0.0 :
+            (double)covered * 100.0 / (double)total_slots;
+        fprintf(stderr,
+                "%stop%zu: slots=%llu coverage=%.2f%% (all %zu pairs)\n",
+                indent,
+                coverage_points[next_point],
+                (unsigned long long)covered,
+                pct,
+                counts.size());
+        next_point++;
+    }
+}
+
 static void cuda_stream_hotset_note_compact_result(uint32_t layer,
                                                    uint32_t expert,
                                                    int hit,
                                                    int miss,
-                                                   int eviction) {
+                                                   int eviction,
+                                                   int window) {
     if (!cuda_stream_hotset_active()) return;
 
     int created = 0;
     cuda_stream_hotset_pair_stats *pair =
         cuda_stream_hotset_pair(layer, expert, &created);
     cuda_stream_hotset_layer_stats &layer_stats = g_stream_hotset.layers[layer];
+    cuda_stream_hotset_window_state *window_stats = NULL;
+    const uint64_t key = cuda_stream_hotset_key(layer, expert);
+    if (window >= 0 && (size_t)window < g_stream_hotset_windows.size()) {
+        window_stats = &g_stream_hotset_windows[(size_t)window];
+        if (window_stats->pair_slots.find(key) == window_stats->pair_slots.end()) {
+            window_stats->unique_pairs++;
+        }
+    }
 
     if (hit) {
         pair->hits++;
         layer_stats.hits++;
+        if (window_stats) window_stats->hits++;
     }
     if (miss) {
         pair->misses++;
         layer_stats.misses++;
+        if (window_stats) window_stats->misses++;
         if (created) {
             pair->first_use_misses++;
             g_stream_hotset.first_use_misses++;
@@ -1080,6 +1168,7 @@ static void cuda_stream_hotset_note_compact_result(uint32_t layer,
         pair->evictions++;
         layer_stats.evictions++;
         g_stream_hotset.evictions++;
+        if (window_stats) window_stats->evictions++;
     }
 }
 
@@ -1087,12 +1176,18 @@ static void cuda_stream_hotset_note_slots(uint32_t layer,
                                           const int32_t *compact_ids,
                                           const int32_t *slot_ids,
                                           uint32_t compact_count,
-                                          uint32_t slot_count) {
+                                          uint32_t slot_count,
+                                          int window) {
     if (!cuda_stream_hotset_active()) return;
     if (!compact_ids || !slot_ids || compact_count == 0 || slot_count == 0) return;
 
     g_stream_hotset.selected_slots += slot_count;
     g_stream_hotset.layers[layer].selected_slots += slot_count;
+    cuda_stream_hotset_window_state *window_stats = NULL;
+    if (window >= 0 && (size_t)window < g_stream_hotset_windows.size()) {
+        window_stats = &g_stream_hotset_windows[(size_t)window];
+        window_stats->selected_slots += slot_count;
+    }
     for (uint32_t i = 0; i < slot_count; i++) {
         const int32_t compact_slot = slot_ids[i];
         if (compact_slot < 0 || (uint32_t)compact_slot >= compact_count) continue;
@@ -1101,6 +1196,10 @@ static void cuda_stream_hotset_note_slots(uint32_t layer,
         cuda_stream_hotset_pair_stats *pair =
             cuda_stream_hotset_pair(layer, (uint32_t)expert, NULL);
         pair->selected_slots++;
+        if (window_stats) {
+            const uint64_t key = cuda_stream_hotset_key(layer, (uint32_t)expert);
+            window_stats->pair_slots[key]++;
+        }
     }
 }
 
@@ -1163,30 +1262,15 @@ static void cuda_stream_hotset_print(void) {
                   return a->expert < b->expert;
               });
     if (!pairs.empty()) {
-        const size_t coverage_points[] = {10u, 50u, 100u, 500u};
-        uint64_t covered = 0;
-        size_t next_point = 0;
+        std::vector<uint64_t> aggregate_counts;
+        aggregate_counts.reserve(pairs.size());
+        for (const cuda_stream_hotset_pair_stats *p : pairs) {
+            aggregate_counts.push_back(p->selected_slots);
+        }
         fprintf(stderr, "  coverage by selected layer/expert frequency:\n");
-        for (size_t i = 0; i < pairs.size() && next_point < 4; i++) {
-            covered += pairs[i]->selected_slots;
-            while (next_point < 4 && i + 1u == coverage_points[next_point]) {
-                const double pct = g_stream_hotset.selected_slots == 0 ? 0.0 :
-                    (double)covered * 100.0 / (double)g_stream_hotset.selected_slots;
-                fprintf(stderr,
-                        "    top%zu: slots=%llu coverage=%.2f%%\n",
-                        coverage_points[next_point],
-                        (unsigned long long)covered,
-                        pct);
-                next_point++;
-            }
-        }
-        while (next_point < 4) {
-            fprintf(stderr,
-                    "    top%zu: n/a (only %zu unique layer/expert pairs)\n",
-                    coverage_points[next_point],
-                    pairs.size());
-            next_point++;
-        }
+        cuda_stream_hotset_print_coverage_values(aggregate_counts,
+                                                 g_stream_hotset.selected_slots,
+                                                 "    ");
 
         const size_t topn = pairs.size() < 10 ? pairs.size() : 10;
         fprintf(stderr, "  top selected layer/expert pairs:\n");
@@ -1204,6 +1288,36 @@ static void cuda_stream_hotset_print(void) {
                     (unsigned long long)p->evictions);
         }
     }
+
+    if (!g_stream_hotset_windows.empty()) {
+        fprintf(stderr,
+                "  per-window coverage (%u decode tokens/window):\n",
+                CUDA_STREAM_HOTSET_WINDOW_TOKENS);
+        for (size_t i = 0; i < g_stream_hotset_windows.size(); i++) {
+            const cuda_stream_hotset_window_state &w = g_stream_hotset_windows[i];
+            if (w.selected_slots == 0) continue;
+            std::vector<uint64_t> window_counts;
+            window_counts.reserve(w.pair_slots.size());
+            for (const auto &kv : w.pair_slots) {
+                if (kv.second != 0) window_counts.push_back(kv.second);
+            }
+            std::sort(window_counts.begin(),
+                      window_counts.end(),
+                      [](uint64_t a, uint64_t b) { return a > b; });
+            fprintf(stderr,
+                    "    tokens=%llu-%llu slots=%llu unique=%llu hits=%llu misses=%llu evictions=%llu\n",
+                    (unsigned long long)w.first_token,
+                    (unsigned long long)w.last_token,
+                    (unsigned long long)w.selected_slots,
+                    (unsigned long long)w.unique_pairs,
+                    (unsigned long long)w.hits,
+                    (unsigned long long)w.misses,
+                    (unsigned long long)w.evictions);
+            cuda_stream_hotset_print_coverage_values(window_counts,
+                                                     w.selected_slots,
+                                                     "      ");
+        }
+    }
 }
 
 static void cuda_stream_hotset_reset(void) {
@@ -1214,6 +1328,9 @@ static void cuda_stream_hotset_reset(void) {
     g_stream_hotset.evictions = 0;
     g_stream_hotset.pairs.clear();
     g_stream_hotset.layers.clear();
+    g_stream_hotset_windows.clear();
+    g_stream_hotset_decode_token_index = 0;
+    g_stream_hotset_last_layer = UINT32_MAX;
 }
 
 static uint64_t cuda_stream_timing_state_sum(const cuda_stream_timing_state *s) {
@@ -3544,6 +3661,8 @@ static int cuda_stream_selected_cache_begin_compact_load(
     uint32_t cache_evictions = 0;
     uint32_t direct_loads = 0;
     const int hotset_active = cuda_stream_hotset_active();
+    const int hotset_window =
+        hotset_active ? cuda_stream_hotset_window_for_layer(layer) : -1;
 
     for (uint32_t i = 0; i < compact_count; i++) {
         if (compact_ids[i] < 0 || (uint32_t)compact_ids[i] >= n_total_expert) {
@@ -3667,7 +3786,8 @@ static int cuda_stream_selected_cache_begin_compact_load(
                                                    (uint32_t)expert,
                                                    hotset_hit,
                                                    hotset_miss,
-                                                   hotset_eviction);
+                                                   hotset_eviction,
+                                                   hotset_window);
         }
     }
 
@@ -3685,7 +3805,8 @@ static int cuda_stream_selected_cache_begin_compact_load(
                                       compact_ids,
                                       slot_ids,
                                       compact_count,
-                                      slot_count);
+                                      slot_count,
+                                      hotset_window);
     }
 
     g_stream_selected_cache.model_map = model_map;
