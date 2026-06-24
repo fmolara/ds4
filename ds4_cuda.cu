@@ -310,6 +310,27 @@ struct cuda_stream_hotset_import_row {
     uint64_t evictions;
 };
 
+struct cuda_stream_hotset_preload_state {
+    int initialized;
+    int enabled;
+    int reported;
+    uint64_t limit;
+    uint64_t malformed;
+    uint64_t range_skipped;
+    size_t profile_rows;
+    size_t rows_after_limit;
+    size_t limit_dropped;
+    uint64_t attempted;
+    uint64_t succeeded;
+    uint64_t already_resident;
+    uint64_t loaded;
+    uint64_t failed;
+    uint64_t evictions;
+    uint64_t nsec;
+    std::vector<cuda_stream_hotset_import_row> rows;
+    std::vector<uint8_t> layer_done;
+};
+
 static cuda_stream_timing_state g_stream_timing;
 static cuda_stream_timing_state g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_COUNT];
 static cuda_end_commands_timing_entry g_end_commands_timing[CUDA_END_COMMANDS_TIMING_MAX];
@@ -321,6 +342,7 @@ static uint32_t g_stream_hotset_import_n_layer;
 static uint32_t g_stream_hotset_import_n_expert;
 static uint64_t g_stream_hotset_import_expert_bytes;
 static int g_stream_hotset_import_reported;
+static cuda_stream_hotset_preload_state g_stream_hotset_preload;
 static std::atomic<int> g_stream_timing_enabled{-1};
 static __thread int g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
 static __thread const char *g_end_commands_next_phase = NULL;
@@ -349,6 +371,8 @@ static void cuda_stream_hotset_export(void);
 static void cuda_stream_hotset_import_maybe_report(void);
 static void cuda_stream_hotset_compare(void);
 static void cuda_stream_hotset_simulate_preload(void);
+static void cuda_stream_hotset_preload_report(void);
+static void cuda_stream_hotset_preload_reset(void);
 static void cuda_stream_hotset_print(void);
 static void cuda_stream_hotset_reset(void);
 
@@ -1666,6 +1690,147 @@ static void cuda_stream_hotset_simulate_preload(void) {
                 (double)avoided_bytes / 1073741824.0,
                 (double)g_stream_hotset_import_expert_bytes / 1048576.0);
     }
+}
+
+static uint64_t cuda_stream_hotset_preload_limit(void) {
+    const char *env = getenv("DS4_CUDA_HOTSET_PRELOAD_LIMIT");
+    if (!env || !env[0]) return 500;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(env, &end, 10);
+    if (end == env || errno == ERANGE || (end && *end != '\0')) {
+        fprintf(stderr,
+                "ds4: CUDA hotset preload ignoring invalid DS4_CUDA_HOTSET_PRELOAD_LIMIT=%s; using 500\n",
+                env);
+        return 500;
+    }
+    return (uint64_t)v;
+}
+
+static int cuda_stream_hotset_preload_init(void) {
+    if (g_stream_hotset_preload.initialized) {
+        return g_stream_hotset_preload.enabled;
+    }
+    g_stream_hotset_preload.initialized = 1;
+
+    const char *path = getenv("DS4_CUDA_HOTSET_PRELOAD");
+    if (!path || !path[0]) return 0;
+    if (g_stream_hotset_import_n_layer == 0 ||
+        g_stream_hotset_import_n_expert == 0 ||
+        g_stream_hotset_import_expert_bytes == 0) {
+        fprintf(stderr,
+                "ds4: CUDA hotset preload waiting for model shape/size metadata\n");
+        g_stream_hotset_preload.enabled = 0;
+        return 0;
+    }
+
+    std::vector<cuda_stream_hotset_import_row> valid_rows;
+    uint64_t malformed = 0;
+    uint64_t range_skipped = 0;
+    if (!cuda_stream_hotset_load_profile(path,
+                                         "preload",
+                                         &valid_rows,
+                                         &malformed,
+                                         &range_skipped)) {
+        g_stream_hotset_preload.enabled = 0;
+        return 0;
+    }
+
+    const uint64_t limit = cuda_stream_hotset_preload_limit();
+    size_t kept = valid_rows.size();
+    if (limit != UINT64_MAX && kept > limit) kept = (size_t)limit;
+
+    g_stream_hotset_preload.limit = limit;
+    g_stream_hotset_preload.malformed = malformed;
+    g_stream_hotset_preload.range_skipped = range_skipped;
+    g_stream_hotset_preload.profile_rows = valid_rows.size();
+    g_stream_hotset_preload.rows_after_limit = kept;
+    g_stream_hotset_preload.limit_dropped = valid_rows.size() - kept;
+    g_stream_hotset_preload.rows.assign(valid_rows.begin(),
+                                        valid_rows.begin() + kept);
+    g_stream_hotset_preload.layer_done.assign(g_stream_hotset_import_n_layer, 0);
+    g_stream_hotset_preload.enabled = 1;
+
+    fprintf(stderr,
+            "ds4: CUDA hotset preload enabled path=%s rows=%zu limit=%llu rows_after_limit=%zu\n",
+            path,
+            valid_rows.size(),
+            (unsigned long long)limit,
+            kept);
+    return 1;
+}
+
+static int cuda_stream_hotset_preload_all_layers_done(void) {
+    if (g_stream_hotset_preload.layer_done.empty()) return 0;
+    for (uint8_t done : g_stream_hotset_preload.layer_done) {
+        if (!done) return 0;
+    }
+    return 1;
+}
+
+static void cuda_stream_hotset_preload_report(void) {
+    if (!g_stream_hotset_preload.initialized ||
+        !g_stream_hotset_preload.enabled ||
+        g_stream_hotset_preload.reported) {
+        return;
+    }
+    g_stream_hotset_preload.reported = 1;
+
+    uint64_t loaded_bytes = UINT64_MAX;
+    if (g_stream_hotset_import_expert_bytes != 0 &&
+        g_stream_hotset_preload.loaded <=
+            UINT64_MAX / g_stream_hotset_import_expert_bytes) {
+        loaded_bytes =
+            g_stream_hotset_preload.loaded *
+            g_stream_hotset_import_expert_bytes;
+    }
+
+    fprintf(stderr, "ds4: CUDA hotset preload:\n");
+    fprintf(stderr,
+            "  profile_rows=%zu rows_after_limit=%zu limit=%llu limit_dropped=%zu skipped_invalid=%llu malformed=%llu out_of_range=%llu\n",
+            g_stream_hotset_preload.profile_rows,
+            g_stream_hotset_preload.rows_after_limit,
+            (unsigned long long)g_stream_hotset_preload.limit,
+            g_stream_hotset_preload.limit_dropped,
+            (unsigned long long)(g_stream_hotset_preload.malformed +
+                                 g_stream_hotset_preload.range_skipped),
+            (unsigned long long)g_stream_hotset_preload.malformed,
+            (unsigned long long)g_stream_hotset_preload.range_skipped);
+    fprintf(stderr,
+            "  attempted=%llu succeeded=%llu already_resident=%llu loaded=%llu failed=%llu evictions=%llu\n",
+            (unsigned long long)g_stream_hotset_preload.attempted,
+            (unsigned long long)g_stream_hotset_preload.succeeded,
+            (unsigned long long)g_stream_hotset_preload.already_resident,
+            (unsigned long long)g_stream_hotset_preload.loaded,
+            (unsigned long long)g_stream_hotset_preload.failed,
+            (unsigned long long)g_stream_hotset_preload.evictions);
+    fprintf(stderr,
+            "  estimated_loaded=%.2f GiB time=%.3f s resident_count=%u\n",
+            loaded_bytes == UINT64_MAX ? 0.0 :
+                (double)loaded_bytes / 1073741824.0,
+            cuda_stream_timing_sec(g_stream_hotset_preload.nsec),
+            g_stream_expert_cache.valid ? g_stream_expert_cache.count : 0);
+}
+
+static void cuda_stream_hotset_preload_reset(void) {
+    g_stream_hotset_preload.initialized = 0;
+    g_stream_hotset_preload.enabled = 0;
+    g_stream_hotset_preload.reported = 0;
+    g_stream_hotset_preload.limit = 0;
+    g_stream_hotset_preload.malformed = 0;
+    g_stream_hotset_preload.range_skipped = 0;
+    g_stream_hotset_preload.profile_rows = 0;
+    g_stream_hotset_preload.rows_after_limit = 0;
+    g_stream_hotset_preload.limit_dropped = 0;
+    g_stream_hotset_preload.attempted = 0;
+    g_stream_hotset_preload.succeeded = 0;
+    g_stream_hotset_preload.already_resident = 0;
+    g_stream_hotset_preload.loaded = 0;
+    g_stream_hotset_preload.failed = 0;
+    g_stream_hotset_preload.evictions = 0;
+    g_stream_hotset_preload.nsec = 0;
+    g_stream_hotset_preload.rows.clear();
+    g_stream_hotset_preload.layer_done.clear();
 }
 
 static void cuda_stream_hotset_print(void) {
@@ -3412,6 +3577,7 @@ extern "C" int ds4_gpu_init(void) {
 
 extern "C" void ds4_gpu_cleanup(void) {
     (void)cudaDeviceSynchronize();
+    cuda_stream_hotset_preload_report();
     cuda_stream_timing_print();
     if (g_cublas_ready) {
         (void)cublasDestroy(g_cublas);
@@ -3432,6 +3598,7 @@ extern "C" void ds4_gpu_cleanup(void) {
     g_q8_f32_ranges.clear();
     g_q8_f32_by_offset.clear();
     g_q8_f32_bytes = 0;
+    cuda_stream_hotset_preload_reset();
     if (g_cuda_tmp) {
         (void)cudaFree(g_cuda_tmp);
         g_cuda_tmp = NULL;
@@ -3932,6 +4099,7 @@ extern "C" void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
     g_stream_expert_runtime_gate_bytes = 0;
     g_stream_expert_runtime_down_bytes = 0;
     g_stream_expert_memory_cap_notice = 0;
+    cuda_stream_hotset_preload_reset();
     cuda_stream_selected_cache_invalidate();
     cuda_stream_expert_cache_release_all();
 }
@@ -4557,6 +4725,119 @@ extern "C" int ds4_gpu_stream_expert_cache_seed_experts(
                 n_experts,
                 n,
                 cache->capacity);
+    }
+    return 1;
+}
+
+extern "C" int ds4_gpu_stream_expert_cache_preload_hotset_layer(
+        const ds4_gpu_stream_expert_table *table) {
+    if (!g_ssd_streaming_mode) return 1;
+    if (!table) return 0;
+    if (!cuda_stream_hotset_preload_init()) return 1;
+
+    const void *model_map = table->model_map;
+    const uint64_t model_size = table->model_size;
+    const uint32_t layer = table->layer;
+    const uint32_t n_total_expert = table->n_total_expert;
+    const uint64_t gate_offset = table->gate_offset;
+    const uint64_t up_offset = table->up_offset;
+    const uint64_t down_offset = table->down_offset;
+    const uint64_t gate_expert_bytes = table->gate_expert_bytes;
+    const uint64_t down_expert_bytes = table->down_expert_bytes;
+    if (!model_map ||
+        layer >= g_stream_hotset_import_n_layer ||
+        !cuda_stream_layer_expert_ranges_valid(model_size,
+                                               n_total_expert,
+                                               gate_offset,
+                                               up_offset,
+                                               down_offset,
+                                               gate_expert_bytes,
+                                               down_expert_bytes,
+                                               "hotset preload")) {
+        return 0;
+    }
+    if (layer < g_stream_hotset_preload.layer_done.size() &&
+        g_stream_hotset_preload.layer_done[layer]) {
+        return 1;
+    }
+
+    const double t0 = cuda_wall_sec();
+    cuda_stream_expert_cache *cache =
+        cuda_stream_expert_cache_prepare(gate_expert_bytes,
+                                         down_expert_bytes,
+                                         cuda_stream_expert_cache_configured_budget());
+    if (!cache || cache->capacity == 0) {
+        if (layer < g_stream_hotset_preload.layer_done.size()) {
+            g_stream_hotset_preload.layer_done[layer] = 1;
+        }
+        g_stream_hotset_preload.nsec += cuda_stream_timing_nsec_since(t0);
+        if (cuda_stream_hotset_preload_all_layers_done()) {
+            cuda_stream_hotset_preload_report();
+        }
+        return 1;
+    }
+
+    for (const cuda_stream_hotset_import_row &row :
+         g_stream_hotset_preload.rows) {
+        if (row.layer != layer) continue;
+        g_stream_hotset_preload.attempted++;
+        if (row.expert >= n_total_expert) {
+            g_stream_hotset_preload.range_skipped++;
+            continue;
+        }
+
+        int cache_slot =
+            cuda_stream_expert_cache_find(cache,
+                                          model_map,
+                                          model_size,
+                                          layer,
+                                          n_total_expert,
+                                          row.expert,
+                                          gate_offset,
+                                          up_offset,
+                                          down_offset,
+                                          gate_expert_bytes,
+                                          down_expert_bytes);
+        if (cache_slot >= 0) {
+            cache->slots[(uint32_t)cache_slot].age = ++cache->tick;
+            g_stream_hotset_preload.succeeded++;
+            g_stream_hotset_preload.already_resident++;
+            continue;
+        }
+
+        const uint32_t load_slot = cuda_stream_expert_cache_lru_slot(cache);
+        const int append = !cache->slots[load_slot].valid;
+        if (!cuda_stream_expert_cache_load_slot(cache,
+                                                model_map,
+                                                model_size,
+                                                load_slot,
+                                                layer,
+                                                n_total_expert,
+                                                row.expert,
+                                                gate_offset,
+                                                up_offset,
+                                                down_offset,
+                                                gate_expert_bytes,
+                                                down_expert_bytes)) {
+            g_stream_hotset_preload.failed++;
+            cuda_stream_expert_cache_invalidate();
+            break;
+        }
+        if (append && cache->count < cache->capacity) {
+            cache->count++;
+        } else if (!append) {
+            g_stream_hotset_preload.evictions++;
+        }
+        g_stream_hotset_preload.succeeded++;
+        g_stream_hotset_preload.loaded++;
+    }
+
+    if (layer < g_stream_hotset_preload.layer_done.size()) {
+        g_stream_hotset_preload.layer_done[layer] = 1;
+    }
+    g_stream_hotset_preload.nsec += cuda_stream_timing_nsec_since(t0);
+    if (cuda_stream_hotset_preload_all_layers_done()) {
+        cuda_stream_hotset_preload_report();
     }
     return 1;
 }

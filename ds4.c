@@ -19890,6 +19890,48 @@ static bool metal_graph_seed_streaming_expert_cache_from_hotlist(
     return true;
 }
 
+static bool metal_graph_cuda_hotset_preload(
+        ds4_gpu_graph     *g,
+        const ds4_model   *model,
+        const ds4_weights *weights) {
+#if !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU) && !defined(__APPLE__)
+    const char *path = getenv("DS4_CUDA_HOTSET_PRELOAD");
+    if (!path || !path[0]) return true;
+    if (!g || !g->ssd_streaming || !model || !weights) return false;
+
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *layer = &weights->layer[il];
+        if (!metal_graph_decode_cuda_selected_slots_expected(g, layer)) continue;
+
+        const uint64_t gate_row_bytes = routed_expert_row_bytes(layer->ffn_gate_exps);
+        const uint64_t down_row_bytes = routed_expert_row_bytes(layer->ffn_down_exps);
+        if (layer->ffn_gate_exps->dim[1] > UINT64_MAX / gate_row_bytes ||
+            layer->ffn_down_exps->dim[1] > UINT64_MAX / down_row_bytes) {
+            fprintf(stderr, "ds4: CUDA hotset preload byte size overflow at layer %u\n", il);
+            return false;
+        }
+        const uint64_t gate_expert_bytes =
+            layer->ffn_gate_exps->dim[1] * gate_row_bytes;
+        const uint64_t down_expert_bytes =
+            layer->ffn_down_exps->dim[1] * down_row_bytes;
+        const ds4_gpu_stream_expert_table table =
+            graph_stream_expert_table_make(model,
+                                           layer,
+                                           il,
+                                           gate_expert_bytes,
+                                           down_expert_bytes);
+        if (ds4_gpu_stream_expert_cache_preload_hotset_layer(&table) == 0) {
+            return false;
+        }
+    }
+#else
+    (void)g;
+    (void)model;
+    (void)weights;
+#endif
+    return true;
+}
+
 /* Greedy verifier helper.  Speculative decoding only needs the target model's
  * top token after most accepted draft rows; the full vocabulary row is needed
  * once, for the final committed state that normal sampling will continue from.
@@ -20820,6 +20862,9 @@ static bool metal_graph_prefill_layer_major(
         return false;
     }
     if (!metal_graph_seed_streaming_expert_cache_from_prefill(g, model, weights)) {
+        return false;
+    }
+    if (!metal_graph_cuda_hotset_preload(g, model, weights)) {
         return false;
     }
 

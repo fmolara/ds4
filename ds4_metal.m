@@ -11567,6 +11567,12 @@ int ds4_gpu_stream_expert_cache_seed_experts(
     return 1;
 }
 
+int ds4_gpu_stream_expert_cache_preload_hotset_layer(
+        const ds4_gpu_stream_expert_table *table) {
+    (void)table;
+    return 1;
+}
+
 static uint32_t ds4_gpu_q4_expert_table_group_size(uint32_t n_total_expert) {
     const char *env = getenv("DS4_METAL_Q4_EXPERT_TABLE_GROUP_SIZE");
     if (!env || !env[0]) return 1;

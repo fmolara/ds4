@@ -339,6 +339,12 @@ extern "C" int ds4_gpu_stream_expert_cache_seed_experts(
     return 1;
 }
 
+extern "C" int ds4_gpu_stream_expert_cache_preload_hotset_layer(
+        const ds4_gpu_stream_expert_table *table) {
+    (void)table;
+    return 1;
+}
+
 extern "C" int ds4_gpu_routed_moe_set_selected_override(
         const int32_t *selected,
         uint32_t n_selected) {
