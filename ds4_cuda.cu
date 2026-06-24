@@ -239,6 +239,8 @@ struct cuda_stream_timing_state {
     std::atomic<uint64_t> h2d_upload_bytes;
     std::atomic<uint64_t> h2d_upload_enqueue_nsec;
     std::atomic<uint64_t> stream_sync_nsec;
+    std::atomic<uint64_t> resident_cache_releases;
+    std::atomic<uint64_t> resident_cache_release_entries;
 };
 
 #define CUDA_END_COMMANDS_TIMING_MAX 64
@@ -1844,7 +1846,7 @@ static void cuda_stream_hotset_print(void) {
     }
 
     fprintf(stderr,
-            "  selected slots=%llu unique_layer_experts=%llu first_use_misses=%llu reload_misses=%llu evictions=%llu\n",
+            "  selected slots=%llu unique_layer_experts=%llu first_use_misses=%llu seen_before_misses=%llu evictions=%llu\n",
             (unsigned long long)g_stream_hotset.selected_slots,
             (unsigned long long)g_stream_hotset.unique_pairs,
             (unsigned long long)g_stream_hotset.first_use_misses,
@@ -1899,7 +1901,7 @@ static void cuda_stream_hotset_print(void) {
         for (size_t i = 0; i < topn; i++) {
             const cuda_stream_hotset_pair_stats *p = pairs[i];
             fprintf(stderr,
-                    "    layer=%u expert=%u slots=%llu hits=%llu misses=%llu first=%llu reload=%llu evictions=%llu\n",
+                    "    layer=%u expert=%u slots=%llu hits=%llu misses=%llu first=%llu seen_before=%llu evictions=%llu\n",
                     p->layer,
                     p->expert,
                     (unsigned long long)p->selected_slots,
@@ -1969,7 +1971,9 @@ static uint64_t cuda_stream_timing_state_sum(const cuda_stream_timing_state *s) 
            s->staged_read_nsec.load(std::memory_order_relaxed) +
            s->h2d_upload_bytes.load(std::memory_order_relaxed) +
            s->h2d_upload_enqueue_nsec.load(std::memory_order_relaxed) +
-           s->stream_sync_nsec.load(std::memory_order_relaxed);
+           s->stream_sync_nsec.load(std::memory_order_relaxed) +
+           s->resident_cache_releases.load(std::memory_order_relaxed) +
+           s->resident_cache_release_entries.load(std::memory_order_relaxed);
 }
 
 static void cuda_stream_timing_print_phase(const char *name,
@@ -1994,6 +1998,16 @@ static void cuda_stream_timing_print_phase(const char *name,
             (double)s->h2d_upload_bytes.load(std::memory_order_relaxed) / 1073741824.0,
             cuda_stream_timing_sec(s->h2d_upload_enqueue_nsec.load(std::memory_order_relaxed)),
             cuda_stream_timing_sec(s->stream_sync_nsec.load(std::memory_order_relaxed)));
+    const uint64_t releases =
+        s->resident_cache_releases.load(std::memory_order_relaxed);
+    const uint64_t release_entries =
+        s->resident_cache_release_entries.load(std::memory_order_relaxed);
+    if (releases != 0 || release_entries != 0) {
+        fprintf(stderr,
+                "    resident cache releases: calls=%llu entries=%llu\n",
+                (unsigned long long)releases,
+                (unsigned long long)release_entries);
+    }
 }
 
 static void cuda_stream_timing_print(void) {
@@ -2027,6 +2041,8 @@ static void cuda_stream_timing_reset_state(cuda_stream_timing_state *s) {
     s->h2d_upload_bytes.store(0, std::memory_order_relaxed);
     s->h2d_upload_enqueue_nsec.store(0, std::memory_order_relaxed);
     s->stream_sync_nsec.store(0, std::memory_order_relaxed);
+    s->resident_cache_releases.store(0, std::memory_order_relaxed);
+    s->resident_cache_release_entries.store(0, std::memory_order_relaxed);
 }
 
 static void cuda_end_commands_timing_reset(void) {
@@ -2694,6 +2710,23 @@ static void cuda_stream_selected_cache_release(void) {
 }
 
 static void cuda_stream_expert_cache_release_all(void) {
+    if (cuda_stream_timing_enabled() &&
+        (g_stream_expert_cache.valid ||
+         g_stream_expert_cache.gate_ptr ||
+         g_stream_expert_cache.up_ptr ||
+         g_stream_expert_cache.down_ptr ||
+         !g_stream_expert_cache.slots.empty())) {
+        uint64_t valid_entries = 0;
+        for (const cuda_stream_expert_cache_slot &slot :
+             g_stream_expert_cache.slots) {
+            if (slot.valid) valid_entries++;
+        }
+        cuda_stream_timing_add(
+                &cuda_stream_timing_state::resident_cache_releases, 1);
+        cuda_stream_timing_add(
+                &cuda_stream_timing_state::resident_cache_release_entries,
+                valid_entries);
+    }
     if (g_stream_expert_cache.gate_ptr) {
         (void)cudaFree(g_stream_expert_cache.gate_ptr);
     }
