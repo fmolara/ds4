@@ -158,6 +158,8 @@ struct cuda_stream_selected_cache {
 
 struct cuda_stream_expert_cache_slot {
     int valid;
+    uint8_t origin;
+    uint8_t decode_hit_seen;
     const void *model_map;
     uint64_t model_size;
     uint32_t layer;
@@ -169,6 +171,7 @@ struct cuda_stream_expert_cache_slot {
     uint64_t gate_expert_bytes;
     uint64_t down_expert_bytes;
     uint64_t age;
+    uint64_t decode_hits;
 };
 
 struct cuda_stream_expert_cache {
@@ -293,6 +296,12 @@ enum {
     CUDA_STREAM_HOTSET_WINDOW_TOKENS = 32
 };
 
+enum {
+    CUDA_STREAM_EXPERT_ORIGIN_UNKNOWN = 0,
+    CUDA_STREAM_EXPERT_ORIGIN_SESSION_MISS = 1,
+    CUDA_STREAM_EXPERT_ORIGIN_PRELOAD = 2
+};
+
 struct cuda_stream_hotset_window_state {
     uint64_t first_token;
     uint64_t last_token;
@@ -336,6 +345,18 @@ struct cuda_stream_hotset_preload_state {
     std::vector<uint8_t> layer_done;
 };
 
+struct cuda_stream_resident_origin_state {
+    uint64_t preload_loaded;
+    uint64_t preload_entries_used;
+    uint64_t preload_decode_hits;
+    uint64_t preload_evicted_unused;
+    uint64_t preload_evicted_used;
+    uint64_t session_loaded;
+    uint64_t session_decode_hits;
+    uint64_t session_evicted;
+    uint64_t unknown_evicted;
+};
+
 static cuda_stream_timing_state g_stream_timing;
 static cuda_stream_timing_state g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_COUNT];
 static cuda_end_commands_timing_entry g_end_commands_timing[CUDA_END_COMMANDS_TIMING_MAX];
@@ -348,6 +369,7 @@ static uint32_t g_stream_hotset_import_n_expert;
 static uint64_t g_stream_hotset_import_expert_bytes;
 static int g_stream_hotset_import_reported;
 static cuda_stream_hotset_preload_state g_stream_hotset_preload;
+static cuda_stream_resident_origin_state g_stream_resident_origin;
 static std::atomic<int> g_stream_timing_enabled{-1};
 static __thread int g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
 static __thread const char *g_end_commands_next_phase = NULL;
@@ -380,6 +402,8 @@ static void cuda_stream_hotset_preload_report(void);
 static void cuda_stream_hotset_preload_reset(void);
 static void cuda_stream_hotset_print(void);
 static void cuda_stream_hotset_reset(void);
+static void cuda_stream_resident_origin_print(void);
+static void cuda_stream_resident_origin_reset(void);
 
 struct cuda_stream_timing_phase_scope {
     int previous;
@@ -1838,6 +1862,116 @@ static void cuda_stream_hotset_preload_reset(void) {
     g_stream_hotset_preload.layer_done.clear();
 }
 
+static void cuda_stream_resident_origin_reset(void) {
+    memset(&g_stream_resident_origin, 0, sizeof(g_stream_resident_origin));
+}
+
+static void cuda_stream_resident_origin_set(
+        cuda_stream_expert_cache_slot *slot,
+        uint8_t origin) {
+    if (!slot) return;
+    slot->origin = origin;
+    slot->decode_hit_seen = 0;
+    slot->decode_hits = 0;
+}
+
+static void cuda_stream_resident_origin_note_load(uint8_t origin) {
+    if (!cuda_stream_timing_enabled()) return;
+    if (origin == CUDA_STREAM_EXPERT_ORIGIN_PRELOAD) {
+        g_stream_resident_origin.preload_loaded++;
+    } else if (origin == CUDA_STREAM_EXPERT_ORIGIN_SESSION_MISS) {
+        g_stream_resident_origin.session_loaded++;
+    }
+}
+
+static void cuda_stream_resident_origin_note_decode_hit(
+        cuda_stream_expert_cache_slot *slot) {
+    if (!slot || !slot->valid || !cuda_stream_timing_enabled()) return;
+    if (slot->origin == CUDA_STREAM_EXPERT_ORIGIN_PRELOAD) {
+        g_stream_resident_origin.preload_decode_hits++;
+        if (!slot->decode_hit_seen) {
+            g_stream_resident_origin.preload_entries_used++;
+        }
+    } else if (slot->origin == CUDA_STREAM_EXPERT_ORIGIN_SESSION_MISS) {
+        g_stream_resident_origin.session_decode_hits++;
+    }
+    slot->decode_hit_seen = 1;
+    slot->decode_hits++;
+}
+
+static void cuda_stream_resident_origin_note_eviction(
+        const cuda_stream_expert_cache_slot *slot) {
+    if (!slot || !slot->valid || !cuda_stream_timing_enabled()) return;
+    if (slot->origin == CUDA_STREAM_EXPERT_ORIGIN_PRELOAD) {
+        if (slot->decode_hit_seen) {
+            g_stream_resident_origin.preload_evicted_used++;
+        } else {
+            g_stream_resident_origin.preload_evicted_unused++;
+        }
+    } else if (slot->origin == CUDA_STREAM_EXPERT_ORIGIN_SESSION_MISS) {
+        g_stream_resident_origin.session_evicted++;
+    } else {
+        g_stream_resident_origin.unknown_evicted++;
+    }
+}
+
+static void cuda_stream_resident_origin_print(void) {
+    uint64_t preload_still_resident = 0;
+    uint64_t preload_still_unused = 0;
+    uint64_t session_still_resident = 0;
+    uint64_t unknown_still_resident = 0;
+
+    if (g_stream_expert_cache.valid) {
+        for (const cuda_stream_expert_cache_slot &slot :
+             g_stream_expert_cache.slots) {
+            if (!slot.valid) continue;
+            if (slot.origin == CUDA_STREAM_EXPERT_ORIGIN_PRELOAD) {
+                preload_still_resident++;
+                if (!slot.decode_hit_seen) preload_still_unused++;
+            } else if (slot.origin == CUDA_STREAM_EXPERT_ORIGIN_SESSION_MISS) {
+                session_still_resident++;
+            } else {
+                unknown_still_resident++;
+            }
+        }
+    }
+
+    if (g_stream_resident_origin.preload_loaded == 0 &&
+        g_stream_resident_origin.preload_decode_hits == 0 &&
+        g_stream_resident_origin.preload_evicted_unused == 0 &&
+        g_stream_resident_origin.preload_evicted_used == 0 &&
+        g_stream_resident_origin.session_loaded == 0 &&
+        g_stream_resident_origin.session_decode_hits == 0 &&
+        g_stream_resident_origin.session_evicted == 0 &&
+        g_stream_resident_origin.unknown_evicted == 0 &&
+        preload_still_resident == 0 &&
+        session_still_resident == 0 &&
+        unknown_still_resident == 0) {
+        return;
+    }
+
+    fprintf(stderr, "ds4: CUDA resident cache origin diagnostics:\n");
+    fprintf(stderr,
+            "  preload: loaded=%llu used_entries=%llu decode_hits=%llu evicted_unused=%llu evicted_used=%llu still_resident=%llu still_unused=%llu\n",
+            (unsigned long long)g_stream_resident_origin.preload_loaded,
+            (unsigned long long)g_stream_resident_origin.preload_entries_used,
+            (unsigned long long)g_stream_resident_origin.preload_decode_hits,
+            (unsigned long long)g_stream_resident_origin.preload_evicted_unused,
+            (unsigned long long)g_stream_resident_origin.preload_evicted_used,
+            (unsigned long long)preload_still_resident,
+            (unsigned long long)preload_still_unused);
+    fprintf(stderr,
+            "  session_miss: loaded=%llu decode_hits=%llu evicted=%llu still_resident=%llu\n",
+            (unsigned long long)g_stream_resident_origin.session_loaded,
+            (unsigned long long)g_stream_resident_origin.session_decode_hits,
+            (unsigned long long)g_stream_resident_origin.session_evicted,
+            (unsigned long long)session_still_resident);
+    fprintf(stderr,
+            "  unknown: evicted=%llu still_resident=%llu\n",
+            (unsigned long long)g_stream_resident_origin.unknown_evicted,
+            (unsigned long long)unknown_still_resident);
+}
+
 static void cuda_stream_hotset_print(void) {
     fprintf(stderr, "ds4: CUDA hotset diagnostics:\n");
     cuda_stream_hotset_export();
@@ -2043,6 +2177,7 @@ static void cuda_stream_timing_print(void) {
     }
     cuda_stream_timing_print_phase("total", &g_stream_timing);
     cuda_stream_hotset_print();
+    cuda_stream_resident_origin_print();
 }
 
 static void cuda_stream_timing_reset_state(cuda_stream_timing_state *s) {
@@ -2086,6 +2221,7 @@ static void cuda_stream_timing_reset(void) {
         cuda_stream_timing_reset_state(&g_stream_timing_phase[i]);
     }
     cuda_end_commands_timing_reset();
+    cuda_stream_resident_origin_reset();
     cuda_stream_hotset_reset();
 }
 
@@ -3388,6 +3524,8 @@ static int cuda_stream_expert_cache_load_slot(
     }
     cuda_stream_expert_cache_slot &entry = cache->slots[slot];
     entry.valid = 1;
+    entry.origin = CUDA_STREAM_EXPERT_ORIGIN_UNKNOWN;
+    entry.decode_hit_seen = 0;
     entry.model_map = model_map;
     entry.model_size = model_size;
     entry.layer = layer;
@@ -3399,6 +3537,7 @@ static int cuda_stream_expert_cache_load_slot(
     entry.gate_expert_bytes = gate_expert_bytes;
     entry.down_expert_bytes = down_expert_bytes;
     entry.age = ++cache->tick;
+    entry.decode_hits = 0;
     return 1;
 }
 
@@ -3432,6 +3571,7 @@ static int cuda_stream_expert_cache_seed_one(
 
     const uint32_t load_slot = cuda_stream_expert_cache_lru_slot(cache);
     const int append = !cache->slots[load_slot].valid;
+    const cuda_stream_expert_cache_slot evicted_slot = cache->slots[load_slot];
     if (!cuda_stream_expert_cache_load_slot(cache,
                                             model_map,
                                             model_size,
@@ -3445,6 +3585,9 @@ static int cuda_stream_expert_cache_seed_one(
                                             gate_expert_bytes,
                                             down_expert_bytes)) {
         return 0;
+    }
+    if (!append) {
+        cuda_stream_resident_origin_note_eviction(&evicted_slot);
     }
     if (append && cache->count < cache->capacity) cache->count++;
     return 1;
@@ -4431,6 +4574,7 @@ static int cuda_stream_selected_cache_begin_compact_load_impl(
         int hotset_hit = 0;
         int hotset_miss = 0;
         int hotset_eviction = 0;
+        int origin_cache_hit = 0;
 
         if (!expert_cache_disabled) {
             int cache_slot =
@@ -4448,6 +4592,7 @@ static int cuda_stream_selected_cache_begin_compact_load_impl(
             if (cache_slot >= 0) {
                 cache_hits++;
                 hotset_hit = 1;
+                origin_cache_hit = 1;
                 expert_cache->slots[(uint32_t)cache_slot].age =
                     ++expert_cache->tick;
             } else {
@@ -4456,6 +4601,8 @@ static int cuda_stream_selected_cache_begin_compact_load_impl(
                 const uint32_t load_slot =
                     cuda_stream_expert_cache_lru_slot(expert_cache);
                 const int append = !expert_cache->slots[load_slot].valid;
+                const cuda_stream_expert_cache_slot evicted_slot =
+                    expert_cache->slots[load_slot];
                 if (cuda_stream_expert_cache_load_slot(expert_cache,
                                                        model_map,
                                                        model_size,
@@ -4468,9 +4615,15 @@ static int cuda_stream_selected_cache_begin_compact_load_impl(
                                                        down_offset,
                                                        gate_expert_bytes,
                                                        down_expert_bytes)) {
+                    cuda_stream_resident_origin_set(
+                            &expert_cache->slots[load_slot],
+                            CUDA_STREAM_EXPERT_ORIGIN_SESSION_MISS);
+                    cuda_stream_resident_origin_note_load(
+                            CUDA_STREAM_EXPERT_ORIGIN_SESSION_MISS);
                     if (append && expert_cache->count < expert_cache->capacity) {
                         expert_cache->count++;
                     } else if (!append) {
+                        cuda_stream_resident_origin_note_eviction(&evicted_slot);
                         cache_evictions++;
                         hotset_eviction = 1;
                     }
@@ -4498,6 +4651,9 @@ static int cuda_stream_selected_cache_begin_compact_load_impl(
                         hotset_hit = 0;
                         hotset_miss = 1;
                     }
+                } else if (origin_cache_hit) {
+                    cuda_stream_resident_origin_note_decode_hit(
+                            &expert_cache->slots[(uint32_t)cache_slot]);
                 }
             }
         }
@@ -4958,6 +5114,8 @@ extern "C" int ds4_gpu_stream_expert_cache_preload_hotset_layer(
 
         const uint32_t load_slot = cuda_stream_expert_cache_lru_slot(cache);
         const int append = !cache->slots[load_slot].valid;
+        const cuda_stream_expert_cache_slot evicted_slot =
+            cache->slots[load_slot];
         if (!cuda_stream_expert_cache_load_slot(cache,
                                                 model_map,
                                                 model_size,
@@ -4974,9 +5132,14 @@ extern "C" int ds4_gpu_stream_expert_cache_preload_hotset_layer(
             cuda_stream_expert_cache_invalidate();
             break;
         }
+        cuda_stream_resident_origin_set(&cache->slots[load_slot],
+                                        CUDA_STREAM_EXPERT_ORIGIN_PRELOAD);
+        cuda_stream_resident_origin_note_load(
+                CUDA_STREAM_EXPERT_ORIGIN_PRELOAD);
         if (append && cache->count < cache->capacity) {
             cache->count++;
         } else if (!append) {
+            cuda_stream_resident_origin_note_eviction(&evicted_slot);
             g_stream_hotset_preload.evictions++;
         }
         g_stream_hotset_preload.succeeded++;
