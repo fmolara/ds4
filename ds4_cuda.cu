@@ -241,6 +241,9 @@ struct cuda_stream_timing_state {
     std::atomic<uint64_t> stream_sync_nsec;
     std::atomic<uint64_t> resident_cache_releases;
     std::atomic<uint64_t> resident_cache_release_entries;
+    std::atomic<uint64_t> prefill_resident_release_skips;
+    std::atomic<uint64_t> prefill_resident_release_skip_entries;
+    std::atomic<uint64_t> prefill_resident_release_fallback_retries;
 };
 
 #define CUDA_END_COMMANDS_TIMING_MAX 64
@@ -1973,7 +1976,10 @@ static uint64_t cuda_stream_timing_state_sum(const cuda_stream_timing_state *s) 
            s->h2d_upload_enqueue_nsec.load(std::memory_order_relaxed) +
            s->stream_sync_nsec.load(std::memory_order_relaxed) +
            s->resident_cache_releases.load(std::memory_order_relaxed) +
-           s->resident_cache_release_entries.load(std::memory_order_relaxed);
+           s->resident_cache_release_entries.load(std::memory_order_relaxed) +
+           s->prefill_resident_release_skips.load(std::memory_order_relaxed) +
+           s->prefill_resident_release_skip_entries.load(std::memory_order_relaxed) +
+           s->prefill_resident_release_fallback_retries.load(std::memory_order_relaxed);
 }
 
 static void cuda_stream_timing_print_phase(const char *name,
@@ -2007,6 +2013,19 @@ static void cuda_stream_timing_print_phase(const char *name,
                 "    resident cache releases: calls=%llu entries=%llu\n",
                 (unsigned long long)releases,
                 (unsigned long long)release_entries);
+    }
+    const uint64_t skipped =
+        s->prefill_resident_release_skips.load(std::memory_order_relaxed);
+    const uint64_t skipped_entries =
+        s->prefill_resident_release_skip_entries.load(std::memory_order_relaxed);
+    const uint64_t fallback_retries =
+        s->prefill_resident_release_fallback_retries.load(std::memory_order_relaxed);
+    if (skipped != 0 || skipped_entries != 0 || fallback_retries != 0) {
+        fprintf(stderr,
+                "    prefill resident cache preserve: skipped_releases=%llu skipped_entries=%llu fallback_retries=%llu\n",
+                (unsigned long long)skipped,
+                (unsigned long long)skipped_entries,
+                (unsigned long long)fallback_retries);
     }
 }
 
@@ -2043,6 +2062,9 @@ static void cuda_stream_timing_reset_state(cuda_stream_timing_state *s) {
     s->stream_sync_nsec.store(0, std::memory_order_relaxed);
     s->resident_cache_releases.store(0, std::memory_order_relaxed);
     s->resident_cache_release_entries.store(0, std::memory_order_relaxed);
+    s->prefill_resident_release_skips.store(0, std::memory_order_relaxed);
+    s->prefill_resident_release_skip_entries.store(0, std::memory_order_relaxed);
+    s->prefill_resident_release_fallback_retries.store(0, std::memory_order_relaxed);
 }
 
 static void cuda_end_commands_timing_reset(void) {
@@ -2709,18 +2731,28 @@ static void cuda_stream_selected_cache_release(void) {
     memset(&g_stream_selected_cache, 0, sizeof(g_stream_selected_cache));
 }
 
+static uint64_t cuda_stream_expert_cache_valid_entries(void) {
+    uint64_t valid_entries = 0;
+    for (const cuda_stream_expert_cache_slot &slot :
+         g_stream_expert_cache.slots) {
+        if (slot.valid) valid_entries++;
+    }
+    return valid_entries;
+}
+
+static int cuda_stream_expert_cache_has_state(void) {
+    return g_stream_expert_cache.valid ||
+           g_stream_expert_cache.gate_ptr ||
+           g_stream_expert_cache.up_ptr ||
+           g_stream_expert_cache.down_ptr ||
+           !g_stream_expert_cache.slots.empty();
+}
+
 static void cuda_stream_expert_cache_release_all(void) {
     if (cuda_stream_timing_enabled() &&
-        (g_stream_expert_cache.valid ||
-         g_stream_expert_cache.gate_ptr ||
-         g_stream_expert_cache.up_ptr ||
-         g_stream_expert_cache.down_ptr ||
-         !g_stream_expert_cache.slots.empty())) {
-        uint64_t valid_entries = 0;
-        for (const cuda_stream_expert_cache_slot &slot :
-             g_stream_expert_cache.slots) {
-            if (slot.valid) valid_entries++;
-        }
+        cuda_stream_expert_cache_has_state()) {
+        const uint64_t valid_entries =
+            cuda_stream_expert_cache_valid_entries();
         cuda_stream_timing_add(
                 &cuda_stream_timing_state::resident_cache_releases, 1);
         cuda_stream_timing_add(
@@ -4242,7 +4274,7 @@ extern "C" int ds4_gpu_stream_expert_cache_seed_selected(
     return 1;
 }
 
-static int cuda_stream_selected_cache_begin_compact_load(
+static int cuda_stream_selected_cache_begin_compact_load_impl(
         const void    *model_map,
         uint64_t       model_size,
         uint32_t       layer,
@@ -4257,7 +4289,8 @@ static int cuda_stream_selected_cache_begin_compact_load(
         uint64_t       gate_expert_bytes,
         uint64_t       down_expert_bytes,
         int            strict_failure,
-        int            allow_global_cache) {
+        int            allow_global_cache,
+        int            preserve_retry_allowed) {
     cuda_stream_selected_cache_invalidate();
     cuda_model_load_progress_finish();
 
@@ -4289,8 +4322,49 @@ static int cuda_stream_selected_cache_begin_compact_load(
         return 0;
     }
 
+    const char *preserve_prefill_resident_env =
+        getenv("DS4_CUDA_PRESERVE_RESIDENT_CACHE_DURING_PREFILL");
+    const int preserve_prefill_resident_cache =
+        !allow_global_cache &&
+        preserve_retry_allowed &&
+        preserve_prefill_resident_env &&
+        strcmp(preserve_prefill_resident_env, "1") == 0;
+    auto retry_after_preserve_failure = [&]() -> int {
+        cuda_stream_timing_add(
+                &cuda_stream_timing_state::prefill_resident_release_fallback_retries,
+                1);
+        return cuda_stream_selected_cache_begin_compact_load_impl(
+                model_map,
+                model_size,
+                layer,
+                compact_ids,
+                slot_ids,
+                n_total_expert,
+                compact_count,
+                slot_count,
+                gate_offset,
+                up_offset,
+                down_offset,
+                gate_expert_bytes,
+                down_expert_bytes,
+                strict_failure,
+                allow_global_cache,
+                0);
+    };
+
     if (!allow_global_cache) {
-        cuda_stream_expert_cache_release_all();
+        if (preserve_prefill_resident_cache) {
+            const uint64_t valid_entries =
+                cuda_stream_expert_cache_valid_entries();
+            cuda_stream_timing_add(
+                    &cuda_stream_timing_state::prefill_resident_release_skips,
+                    1);
+            cuda_stream_timing_add(
+                    &cuda_stream_timing_state::prefill_resident_release_skip_entries,
+                    valid_entries);
+        } else {
+            cuda_stream_expert_cache_release_all();
+        }
     }
 
     if (!cuda_stream_selected_ensure_bytes(&g_stream_selected_cache.gate_ptr,
@@ -4309,6 +4383,9 @@ static int cuda_stream_selected_cache_begin_compact_load(
                                          &g_stream_selected_cache.slot_selected_capacity,
                                          slot_count,
                                          "selected expert slots")) {
+        if (preserve_prefill_resident_cache) {
+            return retry_after_preserve_failure();
+        }
         return strict_failure ? 0 : 1;
     }
 
@@ -4449,6 +4526,9 @@ static int cuda_stream_selected_cache_begin_compact_load(
                                                     down_expert_bytes,
                                                     "selected moe_down")) {
                 cuda_stream_selected_cache_invalidate();
+                if (preserve_prefill_resident_cache) {
+                    return retry_after_preserve_failure();
+                }
                 return strict_failure ? 0 : 1;
             }
             if (!hotset_hit && !hotset_miss) hotset_miss = 1;
@@ -4470,6 +4550,9 @@ static int cuda_stream_selected_cache_begin_compact_load(
                             cudaMemcpyHostToDevice),
                  "streaming selected slot upload")) {
         cuda_stream_selected_cache_invalidate();
+        if (preserve_prefill_resident_cache) {
+            return retry_after_preserve_failure();
+        }
         return strict_failure ? 0 : 1;
     }
 
@@ -4527,6 +4610,41 @@ static int cuda_stream_selected_cache_begin_compact_load(
                 (double)compact_down_bytes / 1048576.0);
     }
     return 1;
+}
+
+static int cuda_stream_selected_cache_begin_compact_load(
+        const void    *model_map,
+        uint64_t       model_size,
+        uint32_t       layer,
+        const int32_t *compact_ids,
+        const int32_t *slot_ids,
+        uint32_t       n_total_expert,
+        uint32_t       compact_count,
+        uint32_t       slot_count,
+        uint64_t       gate_offset,
+        uint64_t       up_offset,
+        uint64_t       down_offset,
+        uint64_t       gate_expert_bytes,
+        uint64_t       down_expert_bytes,
+        int            strict_failure,
+        int            allow_global_cache) {
+    return cuda_stream_selected_cache_begin_compact_load_impl(
+            model_map,
+            model_size,
+            layer,
+            compact_ids,
+            slot_ids,
+            n_total_expert,
+            compact_count,
+            slot_count,
+            gate_offset,
+            up_offset,
+            down_offset,
+            gate_expert_bytes,
+            down_expert_bytes,
+            strict_failure,
+            allow_global_cache,
+            1);
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_begin_selected_load(
