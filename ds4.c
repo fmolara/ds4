@@ -23157,6 +23157,9 @@ ds4_context_memory ds4_context_memory_estimate(ds4_backend backend,
                                                int         ctx_size) {
     return ds4_context_memory_estimate_with_prefill(backend, ctx_size, 0);
 }
+
+void ds4_gpu_stream_preload_scheduler_note_decode_turn(void) {
+}
 #endif
 
 /* =========================================================================

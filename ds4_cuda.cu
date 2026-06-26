@@ -268,6 +268,8 @@ struct cuda_stream_hotset_pair_stats {
     uint64_t first_use_misses;
     uint64_t reload_misses;
     uint64_t evictions;
+    uint64_t first_seen_token;
+    uint64_t last_seen_token;
 };
 
 struct cuda_stream_hotset_layer_stats {
@@ -354,9 +356,19 @@ enum cuda_stream_preload_scheduler_status {
 };
 
 enum cuda_stream_preload_origin {
-    CUDA_STREAM_PRELOAD_ORIGIN_SESSION = 0,
-    CUDA_STREAM_PRELOAD_ORIGIN_PROFILE,
-    CUDA_STREAM_PRELOAD_ORIGIN_BUILTIN
+    CUDA_STREAM_PRELOAD_ORIGIN_SESSION_FIRST_USE = 0,
+    CUDA_STREAM_PRELOAD_ORIGIN_SESSION_REPEAT,
+    CUDA_STREAM_PRELOAD_ORIGIN_IMPORTED_PROFILE,
+    CUDA_STREAM_PRELOAD_ORIGIN_BUILTIN_HOTLIST,
+    CUDA_STREAM_PRELOAD_ORIGIN_COUNT
+};
+
+enum {
+    CUDA_STREAM_PRELOAD_SCORE_SESSION_FREQUENCY = 16,
+    CUDA_STREAM_PRELOAD_SCORE_FIRST_USE = 256,
+    CUDA_STREAM_PRELOAD_SCORE_RECENCY = 128,
+    CUDA_STREAM_PRELOAD_SCORE_IMPORTED_PROFILE = 192,
+    CUDA_STREAM_PRELOAD_SCORE_PRELOAD_PENALTY = 0
 };
 
 struct cuda_stream_preload_queue_item {
@@ -373,7 +385,13 @@ struct cuda_stream_preload_scheduler_state {
     uint64_t cancelled_entries;
     uint64_t completed_entries;
     uint64_t queued_estimated_bytes;
+    uint64_t build_turn;
+    uint64_t last_build_token;
     std::vector<cuda_stream_preload_queue_item> queue;
+    std::vector<uint64_t> previous_queue_keys;
+    std::vector<uint64_t> previous_top100_keys;
+    std::vector<uint64_t> previous_top500_keys;
+    std::vector<uint64_t> previous_top1000_keys;
 };
 
 struct cuda_stream_preload_scheduler_ops {
@@ -1316,6 +1334,9 @@ static void cuda_stream_hotset_note_slots(uint32_t layer,
         if (expert < 0) continue;
         cuda_stream_hotset_pair_stats *pair =
             cuda_stream_hotset_pair(layer, (uint32_t)expert, NULL);
+        const uint64_t token_number = g_stream_hotset_decode_token_index + 1u;
+        if (pair->first_seen_token == 0) pair->first_seen_token = token_number;
+        pair->last_seen_token = token_number;
         pair->selected_slots++;
         if (window_stats) {
             const uint64_t key = cuda_stream_hotset_key(layer, (uint32_t)expert);
@@ -1922,6 +1943,20 @@ static const char *cuda_stream_preload_scheduler_status_name(
     return "unknown";
 }
 
+static const char *cuda_stream_preload_origin_name(uint32_t origin) {
+    switch (origin) {
+    case CUDA_STREAM_PRELOAD_ORIGIN_SESSION_FIRST_USE:
+        return "session_first_use";
+    case CUDA_STREAM_PRELOAD_ORIGIN_SESSION_REPEAT:
+        return "session_repeat";
+    case CUDA_STREAM_PRELOAD_ORIGIN_IMPORTED_PROFILE:
+        return "imported_profile";
+    case CUDA_STREAM_PRELOAD_ORIGIN_BUILTIN_HOTLIST:
+        return "builtin_hotlist";
+    }
+    return "unknown";
+}
+
 static int cuda_stream_preload_scheduler_queue_item(
         uint32_t layer,
         uint32_t expert,
@@ -1966,7 +2001,7 @@ static int cuda_stream_preload_scheduler_queue_profile(
                     rows[i].layer,
                     rows[i].expert,
                     priority,
-                    CUDA_STREAM_PRELOAD_ORIGIN_PROFILE,
+                    CUDA_STREAM_PRELOAD_ORIGIN_IMPORTED_PROFILE,
                     estimated_bytes)) {
             return 0;
         }
@@ -1983,7 +2018,7 @@ static int cuda_stream_preload_scheduler_queue_session_miss(
             layer,
             expert,
             priority,
-            CUDA_STREAM_PRELOAD_ORIGIN_SESSION,
+            CUDA_STREAM_PRELOAD_ORIGIN_SESSION_FIRST_USE,
             estimated_bytes);
 }
 
@@ -2007,6 +2042,369 @@ static int cuda_stream_preload_scheduler_run_one_step(void) {
     return 0;
 }
 
+struct cuda_stream_preload_candidate {
+    cuda_stream_preload_queue_item item;
+    uint64_t key;
+};
+
+static uint32_t cuda_stream_preload_priority_clamp(uint64_t score) {
+    if (score > UINT32_MAX) return UINT32_MAX;
+    return (uint32_t)score;
+}
+
+static uint64_t cuda_stream_preload_candidate_key(
+        const cuda_stream_preload_queue_item &item) {
+    return cuda_stream_hotset_key(item.layer, item.expert);
+}
+
+static uint64_t cuda_stream_preload_overlap(
+        const std::vector<uint64_t> &a,
+        const std::vector<uint64_t> &b) {
+    if (a.empty() || b.empty()) return 0;
+    std::unordered_set<uint64_t> keys;
+    keys.reserve(a.size());
+    for (uint64_t key : a) keys.insert(key);
+    uint64_t overlap = 0;
+    for (uint64_t key : b) {
+        if (keys.find(key) != keys.end()) overlap++;
+    }
+    return overlap;
+}
+
+static std::vector<uint64_t> cuda_stream_preload_top_keys(size_t limit) {
+    std::vector<uint64_t> keys;
+    const size_t n = g_stream_preload_scheduler.queue.size() < limit ?
+        g_stream_preload_scheduler.queue.size() : limit;
+    keys.reserve(n);
+    for (size_t i = 0; i < n; i++) {
+        keys.push_back(cuda_stream_preload_candidate_key(
+                g_stream_preload_scheduler.queue[i]));
+    }
+    return keys;
+}
+
+static uint64_t cuda_stream_preload_top_bytes(size_t limit) {
+    const size_t n = g_stream_preload_scheduler.queue.size() < limit ?
+        g_stream_preload_scheduler.queue.size() : limit;
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < n; i++) {
+        const uint64_t item_bytes =
+            g_stream_preload_scheduler.queue[i].estimated_bytes;
+        if (item_bytes > UINT64_MAX - bytes) return UINT64_MAX;
+        bytes += item_bytes;
+    }
+    return bytes;
+}
+
+static void cuda_stream_preload_scheduler_print_top_size(size_t limit) {
+    const size_t n = g_stream_preload_scheduler.queue.size() < limit ?
+        g_stream_preload_scheduler.queue.size() : limit;
+    const uint64_t bytes = cuda_stream_preload_top_bytes(limit);
+    fprintf(stderr,
+            "  top%zu: entries=%zu estimated=%.2f GiB\n",
+            limit,
+            n,
+            bytes == UINT64_MAX ? 0.0 : (double)bytes / 1073741824.0);
+}
+
+static void cuda_stream_preload_scheduler_set_queue(
+        std::vector<cuda_stream_preload_queue_item> &queue) {
+    g_stream_preload_scheduler.queue.swap(queue);
+    g_stream_preload_scheduler.status =
+        g_stream_preload_scheduler.queue.empty() ?
+        CUDA_STREAM_PRELOAD_SCHED_IDLE :
+        CUDA_STREAM_PRELOAD_SCHED_QUEUED;
+    g_stream_preload_scheduler.total_queued =
+        (uint64_t)g_stream_preload_scheduler.queue.size();
+    g_stream_preload_scheduler.queued_estimated_bytes = 0;
+    for (const cuda_stream_preload_queue_item &item :
+         g_stream_preload_scheduler.queue) {
+        if (item.estimated_bytes >
+            UINT64_MAX - g_stream_preload_scheduler.queued_estimated_bytes) {
+            g_stream_preload_scheduler.queued_estimated_bytes = UINT64_MAX;
+            break;
+        }
+        g_stream_preload_scheduler.queued_estimated_bytes +=
+            item.estimated_bytes;
+    }
+}
+
+static void cuda_stream_preload_scheduler_print_queue_build(
+        uint64_t previous_candidates,
+        uint64_t overlap,
+        uint64_t new_candidates,
+        uint64_t dropped_candidates,
+        uint64_t top100_overlap,
+        uint64_t top500_overlap,
+        uint64_t top1000_overlap) {
+    uint64_t origin_counts[CUDA_STREAM_PRELOAD_ORIGIN_COUNT] = {0};
+    std::unordered_map<uint32_t, uint64_t> layer_entries;
+    std::unordered_map<uint32_t, uint64_t> layer_bytes;
+    for (const cuda_stream_preload_queue_item &item :
+         g_stream_preload_scheduler.queue) {
+        if (item.origin < CUDA_STREAM_PRELOAD_ORIGIN_COUNT) {
+            origin_counts[item.origin]++;
+        }
+        layer_entries[item.layer]++;
+        if (item.estimated_bytes > UINT64_MAX - layer_bytes[item.layer]) {
+            layer_bytes[item.layer] = UINT64_MAX;
+        } else {
+            layer_bytes[item.layer] += item.estimated_bytes;
+        }
+    }
+
+    fprintf(stderr, "ds4: CUDA preload scheduler queue build:\n");
+    fprintf(stderr,
+            "  turn=%llu state=%s total_candidates=%zu estimated=%.2f GiB previous=%llu overlap=%llu new=%llu dropped=%llu\n",
+            (unsigned long long)g_stream_preload_scheduler.build_turn,
+            cuda_stream_preload_scheduler_status_name(
+                    g_stream_preload_scheduler.status),
+            g_stream_preload_scheduler.queue.size(),
+            g_stream_preload_scheduler.queued_estimated_bytes == UINT64_MAX ?
+                0.0 :
+                (double)g_stream_preload_scheduler.queued_estimated_bytes /
+                    1073741824.0,
+            (unsigned long long)previous_candidates,
+            (unsigned long long)overlap,
+            (unsigned long long)new_candidates,
+            (unsigned long long)dropped_candidates);
+    fprintf(stderr,
+            "  origins: session_first_use=%llu session_repeat=%llu imported_profile=%llu builtin_hotlist=%llu\n",
+            (unsigned long long)origin_counts[CUDA_STREAM_PRELOAD_ORIGIN_SESSION_FIRST_USE],
+            (unsigned long long)origin_counts[CUDA_STREAM_PRELOAD_ORIGIN_SESSION_REPEAT],
+            (unsigned long long)origin_counts[CUDA_STREAM_PRELOAD_ORIGIN_IMPORTED_PROFILE],
+            (unsigned long long)origin_counts[CUDA_STREAM_PRELOAD_ORIGIN_BUILTIN_HOTLIST]);
+    cuda_stream_preload_scheduler_print_top_size(100);
+    cuda_stream_preload_scheduler_print_top_size(500);
+    cuda_stream_preload_scheduler_print_top_size(1000);
+    fprintf(stderr,
+            "  overlap: top100=%llu top500=%llu top1000=%llu\n",
+            (unsigned long long)top100_overlap,
+            (unsigned long long)top500_overlap,
+            (unsigned long long)top1000_overlap);
+
+    std::vector<uint32_t> layers;
+    layers.reserve(layer_entries.size());
+    for (const auto &kv : layer_entries) layers.push_back(kv.first);
+    std::sort(layers.begin(), layers.end());
+    if (!layers.empty()) {
+        fprintf(stderr, "  per-layer queue:\n");
+        for (uint32_t layer : layers) {
+            const uint64_t bytes = layer_bytes[layer];
+            fprintf(stderr,
+                    "    layer=%u entries=%llu estimated=%.2f GiB\n",
+                    layer,
+                    (unsigned long long)layer_entries[layer],
+                    bytes == UINT64_MAX ? 0.0 :
+                        (double)bytes / 1073741824.0);
+        }
+    }
+
+    const size_t topn = g_stream_preload_scheduler.queue.size() < 20 ?
+        g_stream_preload_scheduler.queue.size() : 20;
+    if (topn != 0) {
+        fprintf(stderr, "  top queue entries:\n");
+        for (size_t i = 0; i < topn; i++) {
+            const cuda_stream_preload_queue_item &item =
+                g_stream_preload_scheduler.queue[i];
+            fprintf(stderr,
+                    "    layer=%u expert=%u priority=%u origin=%s\n",
+                    item.layer,
+                    item.expert,
+                    item.priority,
+                    cuda_stream_preload_origin_name(item.origin));
+        }
+    }
+}
+
+static int cuda_stream_preload_scheduler_build_after_decode_turn(void) {
+    if (!cuda_stream_timing_enabled()) return 1;
+
+    const uint64_t previous_token =
+        g_stream_preload_scheduler.last_build_token;
+    const uint64_t current_token = g_stream_hotset_decode_token_index + 1u;
+    const uint64_t expert_bytes = g_stream_hotset_import_expert_bytes;
+    std::unordered_set<uint64_t> imported_keys;
+    std::unordered_map<uint64_t, uint64_t> imported_slots;
+
+    const char *import_path = getenv("DS4_CUDA_HOTSET_IMPORT");
+    if (import_path && import_path[0]) {
+        std::vector<cuda_stream_hotset_import_row> rows;
+        uint64_t malformed = 0;
+        uint64_t range_skipped = 0;
+        if (cuda_stream_hotset_load_profile(import_path,
+                                            "preload queue import",
+                                            &rows,
+                                            &malformed,
+                                            &range_skipped)) {
+            uint64_t limit = cuda_stream_hotset_import_limit();
+            size_t kept = rows.size();
+            if (limit != UINT64_MAX && kept > limit) kept = (size_t)limit;
+            imported_keys.reserve(kept);
+            for (size_t i = 0; i < kept; i++) {
+                const uint64_t key =
+                    cuda_stream_hotset_key(rows[i].layer, rows[i].expert);
+                imported_keys.insert(key);
+                imported_slots[key] = rows[i].slots;
+            }
+        }
+    }
+
+    std::unordered_map<uint32_t, std::vector<cuda_stream_preload_candidate> >
+        by_layer;
+    std::unordered_set<uint64_t> session_keys;
+    for (const auto &kv : g_stream_hotset.pairs) {
+        const cuda_stream_hotset_pair_stats &p = kv.second;
+        if (p.selected_slots == 0) continue;
+        session_keys.insert(kv.first);
+
+        const int seen_this_turn = p.last_seen_token > previous_token;
+        const int existed_before_turn =
+            previous_token != 0 && p.first_seen_token <= previous_token;
+        const uint32_t origin =
+            existed_before_turn ?
+            CUDA_STREAM_PRELOAD_ORIGIN_SESSION_REPEAT :
+            CUDA_STREAM_PRELOAD_ORIGIN_SESSION_FIRST_USE;
+
+        uint64_t score =
+            p.selected_slots * CUDA_STREAM_PRELOAD_SCORE_SESSION_FREQUENCY;
+        score += p.first_use_misses * CUDA_STREAM_PRELOAD_SCORE_FIRST_USE;
+        if (seen_this_turn) score += CUDA_STREAM_PRELOAD_SCORE_RECENCY;
+        if (imported_keys.find(kv.first) != imported_keys.end()) {
+            score += CUDA_STREAM_PRELOAD_SCORE_IMPORTED_PROFILE;
+        }
+        if (score > CUDA_STREAM_PRELOAD_SCORE_PRELOAD_PENALTY) {
+            score -= CUDA_STREAM_PRELOAD_SCORE_PRELOAD_PENALTY;
+        } else {
+            score = 0;
+        }
+
+        cuda_stream_preload_candidate c = {};
+        c.item.layer = p.layer;
+        c.item.expert = p.expert;
+        c.item.priority = cuda_stream_preload_priority_clamp(score);
+        c.item.origin = origin;
+        c.item.estimated_bytes = expert_bytes;
+        c.key = kv.first;
+        by_layer[p.layer].push_back(c);
+    }
+
+    for (const auto &kv : imported_slots) {
+        if (session_keys.find(kv.first) != session_keys.end()) continue;
+        const uint32_t layer = (uint32_t)(kv.first >> 32);
+        const uint32_t expert = (uint32_t)kv.first;
+        uint64_t score =
+            kv.second * CUDA_STREAM_PRELOAD_SCORE_SESSION_FREQUENCY;
+        score += CUDA_STREAM_PRELOAD_SCORE_IMPORTED_PROFILE;
+        cuda_stream_preload_candidate c = {};
+        c.item.layer = layer;
+        c.item.expert = expert;
+        c.item.priority = cuda_stream_preload_priority_clamp(score);
+        c.item.origin = CUDA_STREAM_PRELOAD_ORIGIN_IMPORTED_PROFILE;
+        c.item.estimated_bytes = expert_bytes;
+        c.key = kv.first;
+        by_layer[layer].push_back(c);
+    }
+
+    std::vector<uint32_t> layers;
+    layers.reserve(by_layer.size());
+    for (auto &kv : by_layer) {
+        layers.push_back(kv.first);
+        std::vector<cuda_stream_preload_candidate> &v = kv.second;
+        std::sort(v.begin(),
+                  v.end(),
+                  [](const cuda_stream_preload_candidate &a,
+                     const cuda_stream_preload_candidate &b) {
+                      if (a.item.priority != b.item.priority) {
+                          return a.item.priority > b.item.priority;
+                      }
+                      if (a.item.origin != b.item.origin) {
+                          return a.item.origin < b.item.origin;
+                      }
+                      if (a.item.layer != b.item.layer) {
+                          return a.item.layer < b.item.layer;
+                      }
+                      return a.item.expert < b.item.expert;
+                  });
+    }
+    std::sort(layers.begin(), layers.end());
+
+    /* Build a balanced queue: each layer contributes at most one candidate per
+     * round, ordered by its local score.  This prevents a high-frequency layer
+     * from monopolizing the front of the future async preload queue. */
+    std::unordered_map<uint32_t, size_t> layer_pos;
+    std::vector<cuda_stream_preload_queue_item> next_queue;
+    size_t remaining = 0;
+    for (const auto &kv : by_layer) remaining += kv.second.size();
+    next_queue.reserve(remaining);
+    while (next_queue.size() < remaining) {
+        int progressed = 0;
+        for (uint32_t layer : layers) {
+            std::vector<cuda_stream_preload_candidate> &v = by_layer[layer];
+            size_t &pos = layer_pos[layer];
+            if (pos >= v.size()) continue;
+            next_queue.push_back(v[pos].item);
+            pos++;
+            progressed = 1;
+        }
+        if (!progressed) break;
+    }
+
+    const std::vector<uint64_t> previous_queue =
+        g_stream_preload_scheduler.previous_queue_keys;
+    const std::vector<uint64_t> previous_top100 =
+        g_stream_preload_scheduler.previous_top100_keys;
+    const std::vector<uint64_t> previous_top500 =
+        g_stream_preload_scheduler.previous_top500_keys;
+    const std::vector<uint64_t> previous_top1000 =
+        g_stream_preload_scheduler.previous_top1000_keys;
+
+    cuda_stream_preload_scheduler_set_queue(next_queue);
+    g_stream_preload_scheduler.build_turn++;
+
+    std::vector<uint64_t> current_queue;
+    current_queue.reserve(g_stream_preload_scheduler.queue.size());
+    for (const cuda_stream_preload_queue_item &item :
+         g_stream_preload_scheduler.queue) {
+        current_queue.push_back(cuda_stream_preload_candidate_key(item));
+    }
+    const uint64_t overlap =
+        cuda_stream_preload_overlap(previous_queue, current_queue);
+    const uint64_t new_candidates =
+        current_queue.size() >= overlap ? current_queue.size() - overlap : 0;
+    const uint64_t dropped_candidates =
+        previous_queue.size() >= overlap ? previous_queue.size() - overlap : 0;
+
+    std::vector<uint64_t> current_top100 =
+        cuda_stream_preload_top_keys(100);
+    std::vector<uint64_t> current_top500 =
+        cuda_stream_preload_top_keys(500);
+    std::vector<uint64_t> current_top1000 =
+        cuda_stream_preload_top_keys(1000);
+    const uint64_t top100_overlap =
+        cuda_stream_preload_overlap(previous_top100, current_top100);
+    const uint64_t top500_overlap =
+        cuda_stream_preload_overlap(previous_top500, current_top500);
+    const uint64_t top1000_overlap =
+        cuda_stream_preload_overlap(previous_top1000, current_top1000);
+
+    cuda_stream_preload_scheduler_print_queue_build(
+            previous_queue.size(),
+            overlap,
+            new_candidates,
+            dropped_candidates,
+            top100_overlap,
+            top500_overlap,
+            top1000_overlap);
+
+    g_stream_preload_scheduler.previous_queue_keys.swap(current_queue);
+    g_stream_preload_scheduler.previous_top100_keys.swap(current_top100);
+    g_stream_preload_scheduler.previous_top500_keys.swap(current_top500);
+    g_stream_preload_scheduler.previous_top1000_keys.swap(current_top1000);
+    g_stream_preload_scheduler.last_build_token = current_token;
+    return 1;
+}
+
 static const cuda_stream_preload_scheduler_ops
 g_stream_preload_scheduler_ops = {
     cuda_stream_preload_scheduler_queue_profile,
@@ -2028,6 +2426,12 @@ static void cuda_stream_preload_scheduler_reset(void) {
     g_stream_preload_scheduler.cancelled_entries = 0;
     g_stream_preload_scheduler.completed_entries = 0;
     g_stream_preload_scheduler.queued_estimated_bytes = 0;
+    g_stream_preload_scheduler.build_turn = 0;
+    g_stream_preload_scheduler.last_build_token = 0;
+    g_stream_preload_scheduler.previous_queue_keys.clear();
+    g_stream_preload_scheduler.previous_top100_keys.clear();
+    g_stream_preload_scheduler.previous_top500_keys.clear();
+    g_stream_preload_scheduler.previous_top1000_keys.clear();
 }
 
 static void cuda_stream_preload_scheduler_print(void) {
@@ -4041,6 +4445,11 @@ extern "C" void ds4_gpu_cleanup(void) {
         g_model_prefetch_stream = NULL;
     }
     cuda_stream_timing_reset();
+}
+
+extern "C" void ds4_gpu_stream_preload_scheduler_note_decode_turn(void) {
+    if (!g_ssd_streaming_mode) return;
+    (void)cuda_stream_preload_scheduler_build_after_decode_turn();
 }
 
 __global__ static void fill_f32_kernel(float *x, uint64_t n, float v);

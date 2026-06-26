@@ -130,6 +130,7 @@ int ds4_gpu_stream_expert_cache_seed_experts(
         uint32_t                           n_experts);
 int ds4_gpu_stream_expert_cache_preload_hotset_layer(
         const ds4_gpu_stream_expert_table *table);
+void ds4_gpu_stream_preload_scheduler_note_decode_turn(void);
 void ds4_gpu_print_memory_report(const char *label);
 
 /* =========================================================================

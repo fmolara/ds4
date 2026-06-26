@@ -127,6 +127,14 @@ already ranks rows by selected slots. Per-layer balancing may become useful if
 the profile over-concentrates on a few layers and produces early evictions in
 others, but that should be measured before adding policy complexity.
 
+The initial queue builder keeps scoring and ordering separate. It scores each
+candidate from observed session frequency, first-use misses, recency, imported
+profile evidence, and a reserved preload penalty. It then builds the final
+queue with a balanced round-robin over layers: each layer contributes at most
+one candidate per pass, using its local priority order. This prevents one
+high-frequency layer from monopolizing the front of the future async preload
+queue before we have measurements proving that such concentration is useful.
+
 ## Why a100-pcie-streaming May Still Win Today
 
 The `a100-pcie-streaming` branch may still win some short benchmarks today even

@@ -1,5 +1,6 @@
 #include "ds4.h"
 #include "ds4_distributed.h"
+#include "ds4_gpu.h"
 #include "ds4_help.h"
 #include "linenoise.h"
 
@@ -529,6 +530,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
     const double t_decode1 = cli_now_sec();
     generation_done(&printer);
     if (cli_interrupt_requested()) cli_interrupt_clear();
+    ds4_gpu_stream_preload_scheduler_note_decode_turn();
 
     const double prefill_s = t_prefill1 - t_prefill0;
     const double decode_s = t_decode1 - t_decode0;
@@ -944,6 +946,9 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
                                         &printer,
                                         cli_prefill_progress_cb,
                                         &progress);
+        if (rc == 0) {
+            ds4_gpu_stream_preload_scheduler_note_decode_turn();
+        }
     }
 
     ds4_tokens_free(&prompt);
@@ -1198,6 +1203,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat, c
     }
     const double t_decode1 = cli_now_sec();
     generation_done(&printer);
+    ds4_gpu_stream_preload_scheduler_note_decode_turn();
 
     const bool interrupted = cli_interrupt_requested();
     if (interrupted && generated == 0) {
