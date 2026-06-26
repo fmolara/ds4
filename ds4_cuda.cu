@@ -304,6 +304,19 @@ enum {
     CUDA_STREAM_EXPERT_ORIGIN_PRELOAD = 2
 };
 
+enum cuda_stream_resident_loss_reason {
+    CUDA_STREAM_RESIDENT_LOSS_UNKNOWN = 0,
+    CUDA_STREAM_RESIDENT_LOSS_LRU,
+    CUDA_STREAM_RESIDENT_LOSS_RELEASE_ALL,
+    CUDA_STREAM_RESIDENT_LOSS_REALLOC,
+    CUDA_STREAM_RESIDENT_LOSS_MODEL_CHANGE,
+    CUDA_STREAM_RESIDENT_LOSS_BUDGET_CHANGE,
+    CUDA_STREAM_RESIDENT_LOSS_CLEANUP,
+    CUDA_STREAM_RESIDENT_LOSS_PREFILL_RELEASE,
+    CUDA_STREAM_RESIDENT_LOSS_FALLBACK,
+    CUDA_STREAM_RESIDENT_LOSS_COUNT
+};
+
 struct cuda_stream_hotset_window_state {
     uint64_t first_token;
     uint64_t last_token;
@@ -420,6 +433,58 @@ struct cuda_stream_resident_origin_state {
     uint64_t unknown_evicted;
 };
 
+struct cuda_stream_resident_lifecycle_tombstone {
+    uint32_t layer;
+    uint32_t expert;
+    uint32_t reason;
+    uint32_t origin;
+    uint64_t lost_turn;
+    uint64_t lost_window;
+    uint64_t decode_hits;
+    uint64_t lost_count;
+};
+
+struct cuda_stream_resident_lifecycle_layer {
+    uint64_t resident_last;
+    uint64_t survived;
+    uint64_t new_entries;
+    uint64_t disappeared;
+    uint64_t lost_by_reason[CUDA_STREAM_RESIDENT_LOSS_COUNT];
+    uint64_t later_needed_by_reason[CUDA_STREAM_RESIDENT_LOSS_COUNT];
+};
+
+struct cuda_stream_resident_lifecycle_reuse {
+    uint32_t layer;
+    uint32_t expert;
+    uint32_t last_reason;
+    uint64_t count;
+    uint64_t turns_until_reuse_sum;
+};
+
+struct cuda_stream_resident_lifecycle_turn {
+    uint64_t turn;
+    uint64_t resident;
+    uint64_t survived;
+    uint64_t new_entries;
+    uint64_t disappeared;
+};
+
+struct cuda_stream_resident_lifecycle_state {
+    uint64_t turn;
+    uint64_t lost_by_reason[CUDA_STREAM_RESIDENT_LOSS_COUNT];
+    uint64_t later_needed_by_reason[CUDA_STREAM_RESIDENT_LOSS_COUNT];
+    uint64_t miss_after_lru_eviction;
+    uint64_t miss_after_release;
+    uint64_t miss_after_other_loss;
+    uint64_t reused_entries;
+    uint64_t turns_until_reuse_sum;
+    std::unordered_set<uint64_t> previous_resident;
+    std::unordered_map<uint64_t, cuda_stream_resident_lifecycle_tombstone> tombstones;
+    std::unordered_map<uint32_t, cuda_stream_resident_lifecycle_layer> layers;
+    std::unordered_map<uint64_t, cuda_stream_resident_lifecycle_reuse> reused_keys;
+    std::vector<cuda_stream_resident_lifecycle_turn> turns;
+};
+
 static cuda_stream_timing_state g_stream_timing;
 static cuda_stream_timing_state g_stream_timing_phase[CUDA_STREAM_TIMING_PHASE_COUNT];
 static cuda_end_commands_timing_entry g_end_commands_timing[CUDA_END_COMMANDS_TIMING_MAX];
@@ -434,6 +499,7 @@ static int g_stream_hotset_import_reported;
 static cuda_stream_hotset_preload_state g_stream_hotset_preload;
 static cuda_stream_preload_scheduler_state g_stream_preload_scheduler;
 static cuda_stream_resident_origin_state g_stream_resident_origin;
+static cuda_stream_resident_lifecycle_state g_stream_resident_lifecycle;
 static std::atomic<int> g_stream_timing_enabled{-1};
 static __thread int g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
 static __thread const char *g_end_commands_next_phase = NULL;
@@ -470,6 +536,16 @@ static void cuda_stream_preload_scheduler_print(void);
 static void cuda_stream_preload_scheduler_reset(void);
 static void cuda_stream_resident_origin_print(void);
 static void cuda_stream_resident_origin_reset(void);
+static void cuda_stream_resident_lifecycle_note_loss(
+        const cuda_stream_expert_cache_slot *slot,
+        cuda_stream_resident_loss_reason reason);
+static void cuda_stream_resident_lifecycle_note_release_all(
+        cuda_stream_resident_loss_reason reason);
+static void cuda_stream_resident_lifecycle_note_miss(uint32_t layer,
+                                                     uint32_t expert);
+static void cuda_stream_resident_lifecycle_snapshot_decode_turn(void);
+static void cuda_stream_resident_lifecycle_print(void);
+static void cuda_stream_resident_lifecycle_reset(void);
 
 struct cuda_stream_timing_phase_scope {
     int previous;
@@ -1172,6 +1248,172 @@ static void cuda_end_commands_timing_print(void) {
 
 static uint64_t cuda_stream_hotset_key(uint32_t layer, uint32_t expert) {
     return ((uint64_t)layer << 32) | (uint64_t)expert;
+}
+
+static const char *cuda_stream_resident_loss_reason_name(
+        cuda_stream_resident_loss_reason reason) {
+    switch (reason) {
+    case CUDA_STREAM_RESIDENT_LOSS_LRU: return "lru";
+    case CUDA_STREAM_RESIDENT_LOSS_RELEASE_ALL: return "release_all";
+    case CUDA_STREAM_RESIDENT_LOSS_REALLOC: return "realloc";
+    case CUDA_STREAM_RESIDENT_LOSS_MODEL_CHANGE: return "model_change";
+    case CUDA_STREAM_RESIDENT_LOSS_BUDGET_CHANGE: return "budget_change";
+    case CUDA_STREAM_RESIDENT_LOSS_CLEANUP: return "cleanup";
+    case CUDA_STREAM_RESIDENT_LOSS_PREFILL_RELEASE: return "prefill_release";
+    case CUDA_STREAM_RESIDENT_LOSS_FALLBACK: return "fallback";
+    default: return "unknown";
+    }
+}
+
+static cuda_stream_resident_loss_reason cuda_stream_resident_loss_reason_checked(
+        cuda_stream_resident_loss_reason reason) {
+    const int value = (int)reason;
+    if (value < 0 || value >= CUDA_STREAM_RESIDENT_LOSS_COUNT) {
+        return CUDA_STREAM_RESIDENT_LOSS_UNKNOWN;
+    }
+    return reason;
+}
+
+static uint64_t cuda_stream_resident_lifecycle_event_turn(void) {
+    return g_stream_resident_lifecycle.turn + 1u;
+}
+
+static uint64_t cuda_stream_resident_lifecycle_event_window(void) {
+    return g_stream_hotset_decode_token_index / CUDA_STREAM_HOTSET_WINDOW_TOKENS;
+}
+
+static void cuda_stream_resident_lifecycle_note_loss(
+        const cuda_stream_expert_cache_slot *slot,
+        cuda_stream_resident_loss_reason reason) {
+    if (!cuda_stream_timing_enabled() || !slot || !slot->valid) return;
+    reason = cuda_stream_resident_loss_reason_checked(reason);
+    const uint64_t key = cuda_stream_hotset_key(slot->layer, slot->expert);
+    cuda_stream_resident_lifecycle_tombstone &t =
+        g_stream_resident_lifecycle.tombstones[key];
+    t.layer = slot->layer;
+    t.expert = slot->expert;
+    t.reason = (uint32_t)reason;
+    t.origin = slot->origin;
+    t.lost_turn = cuda_stream_resident_lifecycle_event_turn();
+    t.lost_window = cuda_stream_resident_lifecycle_event_window();
+    t.decode_hits = slot->decode_hits;
+    t.lost_count++;
+    g_stream_resident_lifecycle.lost_by_reason[reason]++;
+    g_stream_resident_lifecycle.layers[slot->layer].lost_by_reason[reason]++;
+}
+
+static void cuda_stream_resident_lifecycle_note_release_all(
+        cuda_stream_resident_loss_reason reason) {
+    if (!cuda_stream_timing_enabled()) return;
+    reason = cuda_stream_resident_loss_reason_checked(reason);
+    for (const cuda_stream_expert_cache_slot &slot : g_stream_expert_cache.slots) {
+        if (slot.valid) cuda_stream_resident_lifecycle_note_loss(&slot, reason);
+    }
+}
+
+static int cuda_stream_resident_lifecycle_release_reason_group(
+        cuda_stream_resident_loss_reason reason) {
+    return reason == CUDA_STREAM_RESIDENT_LOSS_RELEASE_ALL ||
+           reason == CUDA_STREAM_RESIDENT_LOSS_PREFILL_RELEASE ||
+           reason == CUDA_STREAM_RESIDENT_LOSS_FALLBACK ||
+           reason == CUDA_STREAM_RESIDENT_LOSS_CLEANUP;
+}
+
+static void cuda_stream_resident_lifecycle_note_miss(uint32_t layer,
+                                                     uint32_t expert) {
+    if (!cuda_stream_timing_enabled()) return;
+    const uint64_t key = cuda_stream_hotset_key(layer, expert);
+    auto it = g_stream_resident_lifecycle.tombstones.find(key);
+    if (it == g_stream_resident_lifecycle.tombstones.end()) return;
+
+    const cuda_stream_resident_lifecycle_tombstone t = it->second;
+    cuda_stream_resident_loss_reason reason =
+        cuda_stream_resident_loss_reason_checked(
+                (cuda_stream_resident_loss_reason)t.reason);
+    g_stream_resident_lifecycle.later_needed_by_reason[reason]++;
+    g_stream_resident_lifecycle.layers[layer].later_needed_by_reason[reason]++;
+    if (reason == CUDA_STREAM_RESIDENT_LOSS_LRU) {
+        g_stream_resident_lifecycle.miss_after_lru_eviction++;
+    } else if (cuda_stream_resident_lifecycle_release_reason_group(reason)) {
+        g_stream_resident_lifecycle.miss_after_release++;
+    } else {
+        g_stream_resident_lifecycle.miss_after_other_loss++;
+    }
+
+    const uint64_t turn = cuda_stream_resident_lifecycle_event_turn();
+    const uint64_t turns_until_reuse =
+        turn >= t.lost_turn ? turn - t.lost_turn : 0;
+    g_stream_resident_lifecycle.reused_entries++;
+    g_stream_resident_lifecycle.turns_until_reuse_sum += turns_until_reuse;
+
+    cuda_stream_resident_lifecycle_reuse &r =
+        g_stream_resident_lifecycle.reused_keys[key];
+    r.layer = layer;
+    r.expert = expert;
+    r.last_reason = (uint32_t)reason;
+    r.count++;
+    r.turns_until_reuse_sum += turns_until_reuse;
+    g_stream_resident_lifecycle.tombstones.erase(it);
+}
+
+static void cuda_stream_resident_lifecycle_snapshot_decode_turn(void) {
+    if (!cuda_stream_timing_enabled()) return;
+
+    std::unordered_set<uint64_t> current;
+    std::unordered_map<uint32_t, uint64_t> layer_resident;
+    current.reserve(g_stream_expert_cache.count);
+    if (g_stream_expert_cache.valid) {
+        for (const cuda_stream_expert_cache_slot &slot :
+             g_stream_expert_cache.slots) {
+            if (!slot.valid) continue;
+            const uint64_t key = cuda_stream_hotset_key(slot.layer, slot.expert);
+            current.insert(key);
+            layer_resident[slot.layer]++;
+        }
+    }
+
+    uint64_t survived = 0;
+    uint64_t new_entries = 0;
+    uint64_t disappeared = 0;
+    for (uint64_t key : current) {
+        const uint32_t layer = (uint32_t)(key >> 32);
+        if (g_stream_resident_lifecycle.previous_resident.find(key) !=
+            g_stream_resident_lifecycle.previous_resident.end()) {
+            survived++;
+            g_stream_resident_lifecycle.layers[layer].survived++;
+        } else {
+            new_entries++;
+            g_stream_resident_lifecycle.layers[layer].new_entries++;
+        }
+    }
+    for (uint64_t key : g_stream_resident_lifecycle.previous_resident) {
+        if (current.find(key) == current.end()) {
+            disappeared++;
+            const uint32_t layer = (uint32_t)(key >> 32);
+            g_stream_resident_lifecycle.layers[layer].disappeared++;
+        }
+    }
+    for (const auto &kv : layer_resident) {
+        g_stream_resident_lifecycle.layers[kv.first].resident_last = kv.second;
+    }
+
+    g_stream_resident_lifecycle.turn++;
+    cuda_stream_resident_lifecycle_turn summary = {};
+    summary.turn = g_stream_resident_lifecycle.turn;
+    summary.resident = (uint64_t)current.size();
+    summary.survived = survived;
+    summary.new_entries = new_entries;
+    summary.disappeared = disappeared;
+    g_stream_resident_lifecycle.turns.push_back(summary);
+    fprintf(stderr,
+            "ds4: CUDA resident lifecycle turn=%llu resident=%llu survived=%llu new=%llu disappeared=%llu\n",
+            (unsigned long long)summary.turn,
+            (unsigned long long)summary.resident,
+            (unsigned long long)summary.survived,
+            (unsigned long long)summary.new_entries,
+            (unsigned long long)summary.disappeared);
+
+    g_stream_resident_lifecycle.previous_resident.swap(current);
 }
 
 static int cuda_stream_hotset_active(void) {
@@ -2559,6 +2801,187 @@ static void cuda_stream_resident_origin_print(void) {
             (unsigned long long)unknown_still_resident);
 }
 
+static uint64_t cuda_stream_resident_lifecycle_layer_reason_sum(
+        const uint64_t values[CUDA_STREAM_RESIDENT_LOSS_COUNT]) {
+    uint64_t total = 0;
+    for (int i = 0; i < CUDA_STREAM_RESIDENT_LOSS_COUNT; i++) {
+        total += values[i];
+    }
+    return total;
+}
+
+static void cuda_stream_resident_lifecycle_print_reason_line(
+        const char *label,
+        const uint64_t values[CUDA_STREAM_RESIDENT_LOSS_COUNT]) {
+    fprintf(stderr, "  %s:", label);
+    int printed = 0;
+    for (int i = 0; i < CUDA_STREAM_RESIDENT_LOSS_COUNT; i++) {
+        if (values[i] == 0) continue;
+        fprintf(stderr,
+                " %s=%llu",
+                cuda_stream_resident_loss_reason_name(
+                        (cuda_stream_resident_loss_reason)i),
+                (unsigned long long)values[i]);
+        printed = 1;
+    }
+    if (!printed) fprintf(stderr, " none");
+    fputc('\n', stderr);
+}
+
+static void cuda_stream_resident_lifecycle_print(void) {
+    uint64_t total_lost =
+        cuda_stream_resident_lifecycle_layer_reason_sum(
+                g_stream_resident_lifecycle.lost_by_reason);
+    uint64_t total_later =
+        cuda_stream_resident_lifecycle_layer_reason_sum(
+                g_stream_resident_lifecycle.later_needed_by_reason);
+    if (g_stream_resident_lifecycle.turn == 0 &&
+        total_lost == 0 &&
+        total_later == 0 &&
+        g_stream_resident_lifecycle.previous_resident.empty()) {
+        return;
+    }
+
+    fprintf(stderr, "ds4: CUDA resident expert lifecycle diagnostics:\n");
+    fprintf(stderr,
+            "  turns=%llu last_resident=%zu tombstones_pending=%zu later_needed=%llu avg_turns_until_reuse=%.2f\n",
+            (unsigned long long)g_stream_resident_lifecycle.turn,
+            g_stream_resident_lifecycle.previous_resident.size(),
+            g_stream_resident_lifecycle.tombstones.size(),
+            (unsigned long long)g_stream_resident_lifecycle.reused_entries,
+            g_stream_resident_lifecycle.reused_entries == 0 ? 0.0 :
+                (double)g_stream_resident_lifecycle.turns_until_reuse_sum /
+                (double)g_stream_resident_lifecycle.reused_entries);
+    cuda_stream_resident_lifecycle_print_reason_line(
+            "lost entries",
+            g_stream_resident_lifecycle.lost_by_reason);
+    cuda_stream_resident_lifecycle_print_reason_line(
+            "later-needed lost entries",
+            g_stream_resident_lifecycle.later_needed_by_reason);
+    fprintf(stderr,
+            "  miss_after: lru=%llu release=%llu other=%llu\n",
+            (unsigned long long)g_stream_resident_lifecycle.miss_after_lru_eviction,
+            (unsigned long long)g_stream_resident_lifecycle.miss_after_release,
+            (unsigned long long)g_stream_resident_lifecycle.miss_after_other_loss);
+
+    struct layer_row {
+        uint32_t layer;
+        uint64_t resident;
+        uint64_t survived;
+        uint64_t new_entries;
+        uint64_t disappeared;
+        uint64_t lost;
+        uint64_t later;
+        uint64_t churn;
+    };
+    std::vector<layer_row> layers;
+    layers.reserve(g_stream_resident_lifecycle.layers.size());
+    for (const auto &kv : g_stream_resident_lifecycle.layers) {
+        const cuda_stream_resident_lifecycle_layer &s = kv.second;
+        layer_row row = {};
+        row.layer = kv.first;
+        row.resident = s.resident_last;
+        row.survived = s.survived;
+        row.new_entries = s.new_entries;
+        row.disappeared = s.disappeared;
+        row.lost = cuda_stream_resident_lifecycle_layer_reason_sum(
+                s.lost_by_reason);
+        row.later = cuda_stream_resident_lifecycle_layer_reason_sum(
+                s.later_needed_by_reason);
+        row.churn = row.new_entries + row.disappeared + row.lost + row.later;
+        if (row.churn != 0 || row.resident != 0) layers.push_back(row);
+    }
+    std::sort(layers.begin(),
+              layers.end(),
+              [](const layer_row &a, const layer_row &b) {
+                  if (a.churn != b.churn) return a.churn > b.churn;
+                  return a.layer < b.layer;
+              });
+    const size_t n_layers = layers.size() < 10 ? layers.size() : 10;
+    if (n_layers != 0) {
+        fprintf(stderr, "  top layers by churn:\n");
+        for (size_t i = 0; i < n_layers; i++) {
+            const layer_row &r = layers[i];
+            fprintf(stderr,
+                    "    layer=%u resident=%llu survived=%llu new=%llu disappeared=%llu lost=%llu later_needed=%llu churn=%llu\n",
+                    r.layer,
+                    (unsigned long long)r.resident,
+                    (unsigned long long)r.survived,
+                    (unsigned long long)r.new_entries,
+                    (unsigned long long)r.disappeared,
+                    (unsigned long long)r.lost,
+                    (unsigned long long)r.later,
+                    (unsigned long long)r.churn);
+        }
+    }
+
+    std::vector<const cuda_stream_resident_lifecycle_reuse *> reused;
+    reused.reserve(g_stream_resident_lifecycle.reused_keys.size());
+    for (const auto &kv : g_stream_resident_lifecycle.reused_keys) {
+        if (kv.second.count != 0) reused.push_back(&kv.second);
+    }
+    std::sort(reused.begin(),
+              reused.end(),
+              [](const cuda_stream_resident_lifecycle_reuse *a,
+                 const cuda_stream_resident_lifecycle_reuse *b) {
+                  if (a->count != b->count) return a->count > b->count;
+                  if (a->layer != b->layer) return a->layer < b->layer;
+                  return a->expert < b->expert;
+              });
+    const size_t n_reused = reused.size() < 10 ? reused.size() : 10;
+    if (n_reused != 0) {
+        fprintf(stderr, "  top keys lost then reused:\n");
+        for (size_t i = 0; i < n_reused; i++) {
+            const cuda_stream_resident_lifecycle_reuse *r = reused[i];
+            fprintf(stderr,
+                    "    layer=%u expert=%u reused=%llu last_reason=%s avg_turns=%.2f\n",
+                    r->layer,
+                    r->expert,
+                    (unsigned long long)r->count,
+                    cuda_stream_resident_loss_reason_name(
+                            (cuda_stream_resident_loss_reason)r->last_reason),
+                    r->count == 0 ? 0.0 :
+                        (double)r->turns_until_reuse_sum / (double)r->count);
+        }
+    }
+
+    const char *dominant = "none";
+    if (g_stream_resident_lifecycle.miss_after_lru_eviction >=
+            g_stream_resident_lifecycle.miss_after_release &&
+        g_stream_resident_lifecycle.miss_after_lru_eviction >=
+            g_stream_resident_lifecycle.miss_after_other_loss &&
+        g_stream_resident_lifecycle.miss_after_lru_eviction != 0) {
+        dominant = "lru";
+    } else if (g_stream_resident_lifecycle.miss_after_release >=
+                   g_stream_resident_lifecycle.miss_after_other_loss &&
+               g_stream_resident_lifecycle.miss_after_release != 0) {
+        dominant = "release";
+    } else if (g_stream_resident_lifecycle.miss_after_other_loss != 0) {
+        dominant = "other";
+    }
+    fprintf(stderr, "  dominant later-miss source: %s\n", dominant);
+}
+
+static void cuda_stream_resident_lifecycle_reset(void) {
+    g_stream_resident_lifecycle.turn = 0;
+    memset(g_stream_resident_lifecycle.lost_by_reason,
+           0,
+           sizeof(g_stream_resident_lifecycle.lost_by_reason));
+    memset(g_stream_resident_lifecycle.later_needed_by_reason,
+           0,
+           sizeof(g_stream_resident_lifecycle.later_needed_by_reason));
+    g_stream_resident_lifecycle.miss_after_lru_eviction = 0;
+    g_stream_resident_lifecycle.miss_after_release = 0;
+    g_stream_resident_lifecycle.miss_after_other_loss = 0;
+    g_stream_resident_lifecycle.reused_entries = 0;
+    g_stream_resident_lifecycle.turns_until_reuse_sum = 0;
+    g_stream_resident_lifecycle.previous_resident.clear();
+    g_stream_resident_lifecycle.tombstones.clear();
+    g_stream_resident_lifecycle.layers.clear();
+    g_stream_resident_lifecycle.reused_keys.clear();
+    g_stream_resident_lifecycle.turns.clear();
+}
+
 static void cuda_stream_hotset_print(void) {
     fprintf(stderr, "ds4: CUDA hotset diagnostics:\n");
     cuda_stream_hotset_export();
@@ -2766,6 +3189,7 @@ static void cuda_stream_timing_print(void) {
     cuda_stream_hotset_print();
     cuda_stream_preload_scheduler_print();
     cuda_stream_resident_origin_print();
+    cuda_stream_resident_lifecycle_print();
 }
 
 static void cuda_stream_timing_reset_state(cuda_stream_timing_state *s) {
@@ -2811,6 +3235,7 @@ static void cuda_stream_timing_reset(void) {
     cuda_end_commands_timing_reset();
     cuda_stream_preload_scheduler_reset();
     cuda_stream_resident_origin_reset();
+    cuda_stream_resident_lifecycle_reset();
     cuda_stream_hotset_reset();
 }
 
@@ -3473,7 +3898,9 @@ static int cuda_stream_expert_cache_has_state(void) {
            !g_stream_expert_cache.slots.empty();
 }
 
-static void cuda_stream_expert_cache_release_all(void) {
+static void cuda_stream_expert_cache_release_all_reason(
+        cuda_stream_resident_loss_reason reason) {
+    cuda_stream_resident_lifecycle_note_release_all(reason);
     if (cuda_stream_timing_enabled() &&
         cuda_stream_expert_cache_has_state()) {
         const uint64_t valid_entries =
@@ -3498,6 +3925,8 @@ static void cuda_stream_expert_cache_release_all(void) {
 }
 
 static void cuda_stream_expert_cache_invalidate(void) {
+    cuda_stream_resident_lifecycle_note_release_all(
+            CUDA_STREAM_RESIDENT_LOSS_UNKNOWN);
     for (cuda_stream_expert_cache_slot &slot : g_stream_expert_cache.slots) {
         slot.valid = 0;
     }
@@ -3898,7 +4327,8 @@ static cuda_stream_expert_cache *cuda_stream_expert_cache_prepare(
         g_stream_expert_cache.gate_expert_bytes == gate_expert_bytes &&
         g_stream_expert_cache.down_expert_bytes == down_expert_bytes;
     if (!same_dims && g_stream_expert_cache.valid) {
-        cuda_stream_expert_cache_release_all();
+        cuda_stream_expert_cache_release_all_reason(
+                CUDA_STREAM_RESIDENT_LOSS_REALLOC);
     }
     if (same_dims &&
         g_stream_expert_cache.capacity != 0 &&
@@ -3927,7 +4357,8 @@ static cuda_stream_expert_cache *cuda_stream_expert_cache_prepare(
         return &g_stream_expert_cache;
     }
 
-    cuda_stream_expert_cache_release_all();
+    cuda_stream_expert_cache_release_all_reason(
+            CUDA_STREAM_RESIDENT_LOSS_REALLOC);
     while (cap != 0) {
         if ((uint64_t)cap > UINT64_MAX / gate_expert_bytes ||
             (uint64_t)cap > UINT64_MAX / down_expert_bytes) {
@@ -3970,7 +4401,8 @@ static cuda_stream_expert_cache *cuda_stream_expert_cache_prepare(
             (void)cudaFree(gate_ptr);
             (void)cudaFree(up_ptr);
             (void)cudaFree(down_ptr);
-            cuda_stream_expert_cache_release_all();
+            cuda_stream_expert_cache_release_all_reason(
+                    CUDA_STREAM_RESIDENT_LOSS_REALLOC);
             return NULL;
         }
 
@@ -4176,6 +4608,9 @@ static int cuda_stream_expert_cache_seed_one(
         return 0;
     }
     if (!append) {
+        cuda_stream_resident_lifecycle_note_loss(
+                &evicted_slot,
+                CUDA_STREAM_RESIDENT_LOSS_LRU);
         cuda_stream_resident_origin_note_eviction(&evicted_slot);
     }
     if (append && cache->count < cache->capacity) cache->count++;
@@ -4382,7 +4817,8 @@ extern "C" void ds4_gpu_cleanup(void) {
         g_cublas = NULL;
     }
     cuda_stream_selected_cache_release();
-    cuda_stream_expert_cache_release_all();
+    cuda_stream_expert_cache_release_all_reason(
+            CUDA_STREAM_RESIDENT_LOSS_CLEANUP);
     cuda_stream_selected_stage_release();
     cuda_model_range_release_all();
     cuda_model_load_progress_reset();
@@ -4449,6 +4885,7 @@ extern "C" void ds4_gpu_cleanup(void) {
 
 extern "C" void ds4_gpu_stream_preload_scheduler_note_decode_turn(void) {
     if (!g_ssd_streaming_mode) return;
+    cuda_stream_resident_lifecycle_snapshot_decode_turn();
     (void)cuda_stream_preload_scheduler_build_after_decode_turn();
 }
 
@@ -4636,7 +5073,8 @@ static int cuda_model_set_host_map(const void *model_map, uint64_t model_size) {
         g_model_registered_size == model_size;
     cuda_stream_selected_cache_invalidate();
     if (!same_backing_model) {
-        cuda_stream_expert_cache_release_all();
+        cuda_stream_expert_cache_release_all_reason(
+                CUDA_STREAM_RESIDENT_LOSS_MODEL_CHANGE);
     }
     cuda_model_range_release_all();
     if (!same_backing_model) {
@@ -4891,7 +5329,8 @@ extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {
     g_stream_expert_memory_cap_notice = 0;
     if (!g_ssd_streaming_mode) {
         cuda_stream_selected_cache_release();
-        cuda_stream_expert_cache_release_all();
+        cuda_stream_expert_cache_release_all_reason(
+                CUDA_STREAM_RESIDENT_LOSS_RELEASE_ALL);
     }
 }
 
@@ -4903,7 +5342,8 @@ extern "C" void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
     g_stream_expert_memory_cap_notice = 0;
     cuda_stream_hotset_preload_reset();
     cuda_stream_selected_cache_invalidate();
-    cuda_stream_expert_cache_release_all();
+    cuda_stream_expert_cache_release_all_reason(
+            CUDA_STREAM_RESIDENT_LOSS_BUDGET_CHANGE);
 }
 
 extern "C" void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
@@ -4935,7 +5375,8 @@ extern "C" void ds4_gpu_stream_expert_cache_reset_route_hotness(void) {
 }
 
 extern "C" void ds4_gpu_stream_expert_cache_release_resident(void) {
-    cuda_stream_expert_cache_release_all();
+    cuda_stream_expert_cache_release_all_reason(
+            CUDA_STREAM_RESIDENT_LOSS_RELEASE_ALL);
 }
 
 extern "C" uint32_t ds4_gpu_stream_expert_cache_budget_for_expert_size(
@@ -5027,7 +5468,8 @@ static int cuda_stream_selected_cache_begin_compact_load_impl(
         uint64_t       down_expert_bytes,
         int            strict_failure,
         int            allow_global_cache,
-        int            preserve_retry_allowed) {
+        int            preserve_retry_allowed,
+        cuda_stream_resident_loss_reason prefill_release_reason) {
     cuda_stream_selected_cache_invalidate();
     cuda_model_load_progress_finish();
 
@@ -5086,7 +5528,8 @@ static int cuda_stream_selected_cache_begin_compact_load_impl(
                 down_expert_bytes,
                 strict_failure,
                 allow_global_cache,
-                0);
+                0,
+                CUDA_STREAM_RESIDENT_LOSS_FALLBACK);
     };
 
     if (!allow_global_cache) {
@@ -5100,7 +5543,7 @@ static int cuda_stream_selected_cache_begin_compact_load_impl(
                     &cuda_stream_timing_state::prefill_resident_release_skip_entries,
                     valid_entries);
         } else {
-            cuda_stream_expert_cache_release_all();
+            cuda_stream_expert_cache_release_all_reason(prefill_release_reason);
         }
     }
 
@@ -5192,6 +5635,8 @@ static int cuda_stream_selected_cache_begin_compact_load_impl(
             } else {
                 cache_misses++;
                 hotset_miss = 1;
+                cuda_stream_resident_lifecycle_note_miss(layer,
+                                                         (uint32_t)expert);
                 const uint32_t load_slot =
                     cuda_stream_expert_cache_lru_slot(expert_cache);
                 const int append = !expert_cache->slots[load_slot].valid;
@@ -5217,6 +5662,9 @@ static int cuda_stream_selected_cache_begin_compact_load_impl(
                     if (append && expert_cache->count < expert_cache->capacity) {
                         expert_cache->count++;
                     } else if (!append) {
+                        cuda_stream_resident_lifecycle_note_loss(
+                                &evicted_slot,
+                                CUDA_STREAM_RESIDENT_LOSS_LRU);
                         cuda_stream_resident_origin_note_eviction(&evicted_slot);
                         cache_evictions++;
                         hotset_eviction = 1;
@@ -5394,7 +5842,8 @@ static int cuda_stream_selected_cache_begin_compact_load(
             down_expert_bytes,
             strict_failure,
             allow_global_cache,
-            1);
+            1,
+            CUDA_STREAM_RESIDENT_LOSS_PREFILL_RELEASE);
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_begin_selected_load(
@@ -5733,6 +6182,9 @@ extern "C" int ds4_gpu_stream_expert_cache_preload_hotset_layer(
         if (append && cache->count < cache->capacity) {
             cache->count++;
         } else if (!append) {
+            cuda_stream_resident_lifecycle_note_loss(
+                    &evicted_slot,
+                    CUDA_STREAM_RESIDENT_LOSS_LRU);
             cuda_stream_resident_origin_note_eviction(&evicted_slot);
             g_stream_hotset_preload.evictions++;
         }
