@@ -76,6 +76,23 @@ The first design target is:
 4. Stop immediately when user work arrives.
 5. Resume only if the session remains active and the resident cache has room.
 
+The intended lifecycle is:
+
+```text
+Turn 1 decode
+  -> build a bounded preload queue from session/profile observations
+  -> wait until the GPU is otherwise idle
+  -> run one small preload tranche
+  -> cancel immediately if a new prompt arrives
+  -> repeat only while the session remains active and useful
+```
+
+The preload scheduler infrastructure should therefore be able to represent
+queued work without executing it, cancel that work cheaply, and report whether
+queued entries were eventually useful. Queueing policy and execution policy
+must remain separate so that a future server can discard stale speculative work
+as soon as user-visible work appears.
+
 The initial preload ladder should be:
 
 ```text

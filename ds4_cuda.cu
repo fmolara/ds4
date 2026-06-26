@@ -345,6 +345,51 @@ struct cuda_stream_hotset_preload_state {
     std::vector<uint8_t> layer_done;
 };
 
+enum cuda_stream_preload_scheduler_status {
+    CUDA_STREAM_PRELOAD_SCHED_IDLE = 0,
+    CUDA_STREAM_PRELOAD_SCHED_QUEUED,
+    CUDA_STREAM_PRELOAD_SCHED_RUNNING,
+    CUDA_STREAM_PRELOAD_SCHED_CANCELLED,
+    CUDA_STREAM_PRELOAD_SCHED_COMPLETED
+};
+
+enum cuda_stream_preload_origin {
+    CUDA_STREAM_PRELOAD_ORIGIN_SESSION = 0,
+    CUDA_STREAM_PRELOAD_ORIGIN_PROFILE,
+    CUDA_STREAM_PRELOAD_ORIGIN_BUILTIN
+};
+
+struct cuda_stream_preload_queue_item {
+    uint32_t layer;
+    uint32_t expert;
+    uint32_t priority;
+    uint32_t origin;
+    uint64_t estimated_bytes;
+};
+
+struct cuda_stream_preload_scheduler_state {
+    cuda_stream_preload_scheduler_status status;
+    uint64_t total_queued;
+    uint64_t cancelled_entries;
+    uint64_t completed_entries;
+    uint64_t queued_estimated_bytes;
+    std::vector<cuda_stream_preload_queue_item> queue;
+};
+
+struct cuda_stream_preload_scheduler_ops {
+    int (*queue_profile)(const cuda_stream_hotset_import_row *rows,
+                         size_t rows_count,
+                         uint64_t limit,
+                         uint64_t estimated_bytes);
+    int (*queue_session_miss)(uint32_t layer,
+                              uint32_t expert,
+                              uint32_t priority,
+                              uint64_t estimated_bytes);
+    void (*cancel)(void);
+    void (*clear)(void);
+    int (*run_one_step)(void);
+};
+
 struct cuda_stream_resident_origin_state {
     uint64_t preload_loaded;
     uint64_t preload_entries_used;
@@ -369,6 +414,7 @@ static uint32_t g_stream_hotset_import_n_expert;
 static uint64_t g_stream_hotset_import_expert_bytes;
 static int g_stream_hotset_import_reported;
 static cuda_stream_hotset_preload_state g_stream_hotset_preload;
+static cuda_stream_preload_scheduler_state g_stream_preload_scheduler;
 static cuda_stream_resident_origin_state g_stream_resident_origin;
 static std::atomic<int> g_stream_timing_enabled{-1};
 static __thread int g_stream_timing_current_phase = CUDA_STREAM_TIMING_PHASE_OTHER;
@@ -402,6 +448,8 @@ static void cuda_stream_hotset_preload_report(void);
 static void cuda_stream_hotset_preload_reset(void);
 static void cuda_stream_hotset_print(void);
 static void cuda_stream_hotset_reset(void);
+static void cuda_stream_preload_scheduler_print(void);
+static void cuda_stream_preload_scheduler_reset(void);
 static void cuda_stream_resident_origin_print(void);
 static void cuda_stream_resident_origin_reset(void);
 
@@ -1862,6 +1910,141 @@ static void cuda_stream_hotset_preload_reset(void) {
     g_stream_hotset_preload.layer_done.clear();
 }
 
+static const char *cuda_stream_preload_scheduler_status_name(
+        cuda_stream_preload_scheduler_status status) {
+    switch (status) {
+    case CUDA_STREAM_PRELOAD_SCHED_IDLE: return "idle";
+    case CUDA_STREAM_PRELOAD_SCHED_QUEUED: return "queued";
+    case CUDA_STREAM_PRELOAD_SCHED_RUNNING: return "running";
+    case CUDA_STREAM_PRELOAD_SCHED_CANCELLED: return "cancelled";
+    case CUDA_STREAM_PRELOAD_SCHED_COMPLETED: return "completed";
+    }
+    return "unknown";
+}
+
+static int cuda_stream_preload_scheduler_queue_item(
+        uint32_t layer,
+        uint32_t expert,
+        uint32_t priority,
+        uint32_t origin,
+        uint64_t estimated_bytes) {
+    cuda_stream_preload_queue_item item;
+    item.layer = layer;
+    item.expert = expert;
+    item.priority = priority;
+    item.origin = origin;
+    item.estimated_bytes = estimated_bytes;
+    try {
+        g_stream_preload_scheduler.queue.push_back(item);
+    } catch (...) {
+        return 0;
+    }
+    g_stream_preload_scheduler.status = CUDA_STREAM_PRELOAD_SCHED_QUEUED;
+    g_stream_preload_scheduler.total_queued++;
+    if (estimated_bytes >
+        UINT64_MAX - g_stream_preload_scheduler.queued_estimated_bytes) {
+        g_stream_preload_scheduler.queued_estimated_bytes = UINT64_MAX;
+    } else {
+        g_stream_preload_scheduler.queued_estimated_bytes += estimated_bytes;
+    }
+    return 1;
+}
+
+static int cuda_stream_preload_scheduler_queue_profile(
+        const cuda_stream_hotset_import_row *rows,
+        size_t rows_count,
+        uint64_t limit,
+        uint64_t estimated_bytes) {
+    if (!rows || rows_count == 0) return 1;
+    size_t n = rows_count;
+    if (limit != 0 && limit < n) n = (size_t)limit;
+    for (size_t i = 0; i < n; i++) {
+        const uint64_t slots = rows[i].slots;
+        const uint32_t priority =
+            slots > UINT32_MAX ? UINT32_MAX : (uint32_t)slots;
+        if (!cuda_stream_preload_scheduler_queue_item(
+                    rows[i].layer,
+                    rows[i].expert,
+                    priority,
+                    CUDA_STREAM_PRELOAD_ORIGIN_PROFILE,
+                    estimated_bytes)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int cuda_stream_preload_scheduler_queue_session_miss(
+        uint32_t layer,
+        uint32_t expert,
+        uint32_t priority,
+        uint64_t estimated_bytes) {
+    return cuda_stream_preload_scheduler_queue_item(
+            layer,
+            expert,
+            priority,
+            CUDA_STREAM_PRELOAD_ORIGIN_SESSION,
+            estimated_bytes);
+}
+
+static void cuda_stream_preload_scheduler_cancel(void) {
+    const uint64_t n = (uint64_t)g_stream_preload_scheduler.queue.size();
+    g_stream_preload_scheduler.cancelled_entries += n;
+    g_stream_preload_scheduler.queue.clear();
+    g_stream_preload_scheduler.queued_estimated_bytes = 0;
+    g_stream_preload_scheduler.status = CUDA_STREAM_PRELOAD_SCHED_CANCELLED;
+}
+
+static void cuda_stream_preload_scheduler_clear(void) {
+    g_stream_preload_scheduler.queue.clear();
+    g_stream_preload_scheduler.queued_estimated_bytes = 0;
+    g_stream_preload_scheduler.status = CUDA_STREAM_PRELOAD_SCHED_IDLE;
+}
+
+static int cuda_stream_preload_scheduler_run_one_step(void) {
+    /* Reserved for a future non-blocking preload tranche.  This infrastructure
+     * commit intentionally performs no CUDA work and changes no cache policy. */
+    return 0;
+}
+
+static const cuda_stream_preload_scheduler_ops
+g_stream_preload_scheduler_ops = {
+    cuda_stream_preload_scheduler_queue_profile,
+    cuda_stream_preload_scheduler_queue_session_miss,
+    cuda_stream_preload_scheduler_cancel,
+    cuda_stream_preload_scheduler_clear,
+    cuda_stream_preload_scheduler_run_one_step
+};
+
+static const cuda_stream_preload_scheduler_ops *
+cuda_stream_preload_scheduler_interface(void) {
+    return &g_stream_preload_scheduler_ops;
+}
+
+static void cuda_stream_preload_scheduler_reset(void) {
+    g_stream_preload_scheduler.queue.clear();
+    g_stream_preload_scheduler.status = CUDA_STREAM_PRELOAD_SCHED_IDLE;
+    g_stream_preload_scheduler.total_queued = 0;
+    g_stream_preload_scheduler.cancelled_entries = 0;
+    g_stream_preload_scheduler.completed_entries = 0;
+    g_stream_preload_scheduler.queued_estimated_bytes = 0;
+}
+
+static void cuda_stream_preload_scheduler_print(void) {
+    (void)cuda_stream_preload_scheduler_interface();
+    fprintf(stderr, "ds4: CUDA preload scheduler:\n");
+    fprintf(stderr,
+            "  state=%s queued_entries=%llu queued_total=%llu cancelled_entries=%llu completed_entries=%llu queued_estimated=%.2f GiB\n",
+            cuda_stream_preload_scheduler_status_name(
+                    g_stream_preload_scheduler.status),
+            (unsigned long long)g_stream_preload_scheduler.queue.size(),
+            (unsigned long long)g_stream_preload_scheduler.total_queued,
+            (unsigned long long)g_stream_preload_scheduler.cancelled_entries,
+            (unsigned long long)g_stream_preload_scheduler.completed_entries,
+            (double)g_stream_preload_scheduler.queued_estimated_bytes /
+                1073741824.0);
+}
+
 static void cuda_stream_resident_origin_reset(void) {
     memset(&g_stream_resident_origin, 0, sizeof(g_stream_resident_origin));
 }
@@ -2177,6 +2360,7 @@ static void cuda_stream_timing_print(void) {
     }
     cuda_stream_timing_print_phase("total", &g_stream_timing);
     cuda_stream_hotset_print();
+    cuda_stream_preload_scheduler_print();
     cuda_stream_resident_origin_print();
 }
 
@@ -2221,6 +2405,7 @@ static void cuda_stream_timing_reset(void) {
         cuda_stream_timing_reset_state(&g_stream_timing_phase[i]);
     }
     cuda_end_commands_timing_reset();
+    cuda_stream_preload_scheduler_reset();
     cuda_stream_resident_origin_reset();
     cuda_stream_hotset_reset();
 }
