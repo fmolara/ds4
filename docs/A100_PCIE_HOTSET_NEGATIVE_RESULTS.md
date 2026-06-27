@@ -93,3 +93,45 @@ Future preload work should instead focus on one of these safer directions:
 
 Resident cache preservation remains the main proven win for persistent
 agent/server workloads on A100 PCIe.
+
+## Session-Aware Local Victim Substitution
+
+The next experiment tested a gated resident-cache eviction policy:
+
+```text
+DS4_CUDA_SESSION_AWARE_EVICTION=1
+```
+
+The policy did not introduce a new cache, pinning, preload, background work, or
+new CUDA work. It kept ordinary LRU, but when two candidate victims had similar
+LRU age, it preferred to keep the entry with higher session value. The value
+was intentionally simple: decode hit count, plus small turn-local recency
+signals.
+
+Measured 10-turn coding-agent session with resident cache preservation enabled:
+
+| Mode | Wall | Avg gen | Decode misses | Staged read | H2D sync |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| preserve only | 309.16 s | 4.105 t/s | 13322 | 87.97 GiB / 41.421 s | 4.259 s |
+| session-aware eviction | 309.42 s | 4.103 t/s | 13305 | 87.86 GiB / 41.058 s | 4.359 s |
+
+Lifecycle result:
+
+| Metric | Preserve only | Session-aware eviction |
+| --- | ---: | ---: |
+| later-needed after LRU | 9023 | 3369 |
+| later-needed after session-aware eviction | 0 | 5637 |
+| total later-needed eviction losses | 9023 | 9006 |
+
+The policy did what it was designed to do locally: `miss_after_lru` dropped
+substantially. However, the alternate victims often became useful shortly
+afterward, so `miss_after_session_eviction` rose almost one-for-one. Total
+later-needed eviction losses stayed essentially unchanged, from 9023 to 9006.
+Wall time and throughput were unchanged.
+
+Conclusion: local victim substitution does not solve the session working-set
+pressure. The resident cache is capacity constrained for this workload, and
+choosing a nearby alternate victim mostly moves the later miss from one key to
+another. Future work should focus on understanding working-set size, stale-entry
+aging, and whether broader capacity or phase-aware policy is needed, not on
+small local LRU tie-breakers alone.
